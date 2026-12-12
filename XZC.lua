@@ -1,0 +1,2370 @@
+-- ===== XZC 第 1/6 段 · 从这里开始 =====
+-- =====================================================================
+-- XZC v0.1
+-- 作者：SBG
+-- 基础：QE V1（NIGHTSAKEN 1.1.2）
+-- 本版改动：
+--   · 只保留两个功能区：自动格挡、体力调节
+--   · ID 库并入 Luoye Pro 多出的条目（动画 +46、音效 +31）
+--   · 外部按钮：点本体开关，拖右上角小方块才能移动
+--   · 自动格挡从「杀手判定盒」改为「玩家脚下圆圈」
+--     杀手进入圈内 + 播放 ID 库里的攻击动画/音效 → 立即格挡
+--   · 圈半径可调（5~60 格），脚下实时画出圆圈
+--   · 体力上限可调，关闭无限体力后完整还原
+--   · 外部浮动开关沿用 X2 版实现（64×64、拖拽不乱飞、位置记忆）
+-- =====================================================================
+
+if getgenv and getgenv().XZC_LOADED then
+    warn("[NS] 已加载，请先 Unload 再重新注入")
+    return
+end
+if getgenv then getgenv().XZC_LOADED = true end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Debris = game:GetService("Debris")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local PlayersFolder = workspace:WaitForChild("Players", 10)
+if not PlayersFolder then return end
+local killersFolder = PlayersFolder:WaitForChild("Killers", 10)
+local survivorsFolder = PlayersFolder:WaitForChild("Survivors", 10)
+if not killersFolder or not survivorsFolder then return end
+
+-- 开局缓存的 folder 引用在换局后会失效（workspace.Players 被重建），
+-- 因此所有需要 folder 的地方都改成每次现取。
+local function getKillersFolder()
+    local pf = workspace:FindFirstChild("Players")
+    return pf and pf:FindFirstChild("Killers")
+end
+
+local MISC = { Fullbright = false, InfStamina = false, StaminaMax = 999, FOV = 120 }
+local staminaThread = nil
+local MIN_FOV, MAX_FOV = 30, 120
+local FOV_DEFAULT = 70          -- 游戏默认 FOV，Reset 时用它恢复
+local FOVValue = FOV_DEFAULT
+local FOV_Active = false        -- 默认不接管相机，用户动过滑块后才生效
+local Halted = false            -- 卸载后所有常驻循环的停止标志
+
+local LG = { enabled = false, saved = {}, destroyed = {}, lightSaved = {}, terrainSaved = {}, conn = nil }
+
+local InvisState = {
+    Enabled = false,
+    OffsetY = -200000,
+    Char = nil,
+    Hum = nil,
+    Root = nil,
+    Parts = {},
+}
+
+local VeerState = { atRunning = false, atMonitors = {}, atConn = nil, atRetry = nil }
+
+local CONFIG = {
+    AutoBlock = false, HitboxTransparency = 0.8,
+    HitboxColor = Color3.fromRGB(255,255,255), HitboxHitColor = Color3.fromRGB(0,255,0),
+    ShowHitboxVisual = true,   -- 圆圈显示（沿用旧字段名，配置兼容）
+    HitboxDistance = 16, ShowOutline = true,   -- 旧判定盒参数，圆圈模式下不再使用
+    OutlineThickness = 0.05,
+    OutlineTransparencyValue = 0.6,
+    HitboxWidth = 6, HitboxLength = 9, HitboxHeight = 6, HitboxMultiplier = 1,
+    AutoPunch = false, AutoPunchAccuracy = 80,
+    PunchAimbot = false, Prediction = 0.3, AimbotRange = 100, DepthOffset = 0,
+    VoidRushControl = false, NoliTurnMult = 1000, NoliTurnSpeed = 10000,
+    DEBUG = true, AutoCoinFlip = false,
+    Shoot_Aim_helper = false,
+    Shoot_Aim_helper_method = "锁定人形根",
+    Shoot_Aim_helper_look_loock = 1.6,
+    Shoot_360_Spin = false, SilentAimDusekkar = false,
+    SilentAimTarget = "杀手", -- "杀手" 或 "幸存者"
+}
+
+-- =====================================================================
+-- QE 融合层配置（来自 DCX.lua）
+-- 只放"判定参数 + DCX 独有功能"的状态，原 NIGHTSAKEN 的 CONFIG 保持不动
+-- =====================================================================
+local QE = {
+    -- 格挡判定
+    Cooldown     = 0.10,   -- 两次格挡最小间隔
+    Delay        = 0.02,   -- 检测到攻击后到实际格挡的延迟
+    WallCheck    = false,  -- 隔墙不格挡（圆圈模式默认关）
+    FacingCheck  = true,   -- 只格挡杀手正面（视野锥）
+    VisionAngle  = 160,    -- 视野锥角度
+    VisionRange  = 20,     -- 该距离内无视角度（贴合贴身/近身战，避免背后方向被角度判掉）
+    BoxOffset    = 3.5,    -- 判定盒相对杀手的前移量（圆圈模式下不再使用）
+    CircleRadius = 15,     -- 脚下圆圈半径（studs），圈内攻击自动格挡
+    BoxMul       = 2.2,    -- 判定盒倍率
+    -- HDT（贴近拖拽）
+    HDT          = false,
+    HDTRange     = 18,
+    HDTSpeed     = 60,
+    HDTPredict   = 0.12,
+    HDTDuration  = 0.6,
+    HDTOnBlock   = false,  -- 格挡命中时顺带贴近
+    -- 工具
+    Noclip       = false,
+    AntiSlow     = false,
+    NoFog        = false,
+    -- ID 库
+    UseUnverifiedIDs = false,  -- 启用 QE 的 83 条未验证 ID（默认关）
+    LogUnknownIDs    = false,  -- 把没匹配上的动画 ID 打到控制台
+    SilentAimDusekkarEnabled = false,
+}
+
+local _remote = nil
+local _remoteFailedAt = nil
+local ShadAutoSlash = { Enabled = false, Delay = 0.1, Distance = 10, Thread = nil }
+
+local ESP_CFG = {
+    EspGen = false, EspKiller = false, EspSurv = false,
+    EspItem = false, EspGear = false, EspCd = false,
+    OutlineOnly = false, NoOutline = false,
+    killerColor = Color3.fromRGB(255, 0, 0),
+    survivorColor = Color3.fromRGB(0, 0, 255),
+    generatorColor = Color3.fromRGB(221, 51, 255),
+    itemColor = Color3.fromRGB(0, 255, 255),
+    gearColor = Color3.fromRGB(255, 165, 0),
+}
+local ESP_LP = LocalPlayer
+local ESP_Cache = {}
+local ESP_GearCache = {}
+local ESP_GenRounds = {}
+
+local KILLER_HITBOX = {
+    ["c00lkidd"] = { dura = 0.27, life = 0.27, width = 5, length = 8, height = 5 },
+    ["Slasher"] = { dura = 0.35, life = 0.35 },
+    ["1x1x1x1"] = { dura = 0.45, life = 0.45 },
+    ["JohnDoe"] = { dura = 0.45, life = 0.45 },
+    ["John Doe"] = { dura = 0.45, life = 0.45 },
+    ["Nosferatu"] = { dura = 0.42, life = 0.42 },
+    ["Sixer"] = { dura = 0.42, life = 0.42, distance = 6.0 },
+    ["Noli"] = { dura = 0.38, life = 0.38 },
+    ["Azure"] = { dura = 0.37, life = 0.37 },
+}
+local DEFAULT_HITBOX = { dura = 0.26, life = 0.26 }
+
+local LocalCharacter, LocalHumanoid, LocalRoot, SpeedMultipliers, FOVMultipliers
+local isPunching = false
+local _punchAnimIds = {
+    ["87259391926321"]=true,["99100240941590"]=true,["72685103823181"]=true,["81905101227053"]=true,
+    ["113936304594883"]=true,["140703210927645"]=true,["136007065400978"]=true,["129843313690921"]=true,
+    ["86709774283672"]=true,["108807732150251"]=true,["138040001965654"]=true,["86096387000557"]=true,
+    ["119850211147676"]=true,["131696603025265"]=true,["119462383658044"]=true,["133491532453922"]=true,
+    ["76649505662612"]=true,["71190646367497"]=true,["72182155407310"]=true,["82605295530067"]=true,
+    ["138407964761603"]=true,["133292581373127"]=true,["116427323741607"]=true,["90970641235403"]=true,
+    ["87716278630738"]=true,["82036084568393"]=true,["138936949998619"]=true,["78440860685556"]=true,
+    ["123825742002486"]=true,["125854302746190"]=true,["132298811847315"]=true,["135209101640984"]=true,
+    ["18568553101"]=true,["423041300"]=true,["423041325"]=true,["423041356"]=true,
+    ["81114852524420"]=true,["82772022662025"]=true,["108911997126897"]=true,["117216912143451"]=true,
+    ["82137285150006"]=true,["102808968188291"]=true,["116616310968045"]=true,["117828699507982"]=true,
+    ["100725497418533"]=true,["105614318732282"]=true,["106086955212611"]=true,["106131211773069"]=true,
+    ["106776364623742"]=true,["107032335460679"]=true,["107640065977686"]=true,["109230267448394"]=true,
+    ["111384272984267"]=true,["111918351126361"]=true,["112135252467978"]=true,["112902284724598"]=true,
+    ["115194624791339"]=true,["119434518007321"]=true,["120307951"]=true,["121086746534252"]=true,
+    ["121255898612475"]=true,["122709416391"]=true,["126355327951215"]=true,["126681776859538"]=true,
+    ["126727756047566"]=true,["126830014841198"]=true,["126896426760253"]=true,["129976080405072"]=true,
+    ["132243194360714"]=true,["133066252175737"]=true,["133363345661032"]=true,["137314737492715"]=true,
+    ["139309647473555"]=true,["139835501033932"]=true,["70483423693126"]=true,["73921036900313"]=true,
+    ["77119710693654"]=true,["81639435858902"]=true,["81803417290685"]=true,["82113744478546"]=true,
+    ["82691533602949"]=true,["879895330952"]=true,["89448354637442"]=true,["90499469533503"]=true,
+    ["91341171001824"]=true,["92173139187970"]=true,["97167027849946"]=true,["98031287364865"]=true,
+    ["98456918873918"]=true,["99135633258223"]=true,
+}
+
+local isBlocking = false
+local _ab_soundIDs = {
+    ["rbxassetid://101199185291628"]=true,["rbxassetid://101553872555606"]=true,["rbxassetid://101698569375359"]=true,
+    ["rbxassetid://104910828105172"]=true,["rbxassetid://105204810054381"]=true,["rbxassetid://105516183226360"]=true,
+    ["rbxassetid://105840448036441"]=true,["rbxassetid://106836941416453"]=true,["rbxassetid://108610718831698"]=true,
+    ["rbxassetid://108651070773439"]=true,["rbxassetid://108907358619313"]=true,["rbxassetid://109348678063422"]=true,
+    ["rbxassetid://109570290393196"]=true,["rbxassetid://113413858159336"]=true,["rbxassetid://135256560060972"]=true,
+    ["rbxassetid://114742322778642"]=true,["rbxassetid://115026634746636"]=true,["rbxassetid://115678417928765"]=true,
+    ["rbxassetid://116468089135195"]=true,["rbxassetid://116581754553533"]=true,["rbxassetid://117173212095661"]=true,
+    ["rbxassetid://117231507259853"]=true,["rbxassetid://118562842802948"]=true,["rbxassetid://119583605486352"]=true,
+    ["rbxassetid://119664480754070"]=true,["rbxassetid://119942598489800"]=true,["rbxassetid://120749612844426"]=true,
+    ["rbxassetid://121954639447247"]=true,["rbxassetid://12222216"]=true,["rbxassetid://123497933758952"]=true,
+    ["rbxassetid://123835423223220"]=true,["rbxassetid://123923371062204"]=true,["rbxassetid://124234993291213"]=true,
+    ["rbxassetid://124903763333174"]=true,["rbxassetid://125213046326879"]=true,["rbxassetid://127557531826290"]=true,
+    ["rbxassetid://128195973631079"]=true,["rbxassetid://128367348686124"]=true,["rbxassetid://128856426573270"]=true,
+    ["rbxassetid://131123355704017"]=true,["rbxassetid://131406927389838"]=true,["rbxassetid://132581672170205"]=true,
+    ["rbxassetid://133709029886490"]=true,["rbxassetid://135319730390518"]=true,["rbxassetid://136323728355613"]=true,
+    ["rbxassetid://137809737339569"]=true,["rbxassetid://139996647355899"]=true,["rbxassetid://140242176732868"]=true,
+    ["rbxassetid://18511965048"]=true,["rbxassetid://70739368096233"]=true,["rbxassetid://71805956520207"]=true,
+    ["rbxassetid://73662192846371"]=true,["rbxassetid://74809026448465"]=true,["rbxassetid://74842815979546"]=true,
+    ["rbxassetid://75330693422988"]=true,["rbxassetid://77649238882198"]=true,["rbxassetid://79391273191671"]=true,
+    ["rbxassetid://79612713897495"]=true,["rbxassetid://79980897195554"]=true,["rbxassetid://80516583309685"]=true,
+    ["rbxassetid://82221759983649"]=true,["rbxassetid://84307400688050"]=true,["rbxassetid://85853080745515"]=true,
+    ["rbxassetid://86174610237192"]=true,["rbxassetid://88589682639517"]=true,["rbxassetid://89004992452376"]=true,
+    ["rbxassetid://92869747208256"]=true,["rbxassetid://93299090238530"]=true,["rbxassetid://94317217837143"]=true,
+    ["rbxassetid://94632255644411"]=true,["rbxassetid://95079963655241"]=true,["rbxassetid://96117920303138"]=true,
+    ["rbxassetid://96594507550917"]=true,["rbxassetid://98111231282218"]=true,["rbxassetid://98675142200448"]=true,
+    ["rbxassetid://98733709078792"]=true,["rbxassetid://98742773509325"]=true,["rbxassetid://99215225043220"]=true,
+    ["rbxassetid://99856718263455"]=true,["rbxassetid://99918466107008"]=true,
+    ["rbxassetid://95863147467940"]=true,
+    ["rbxassetid://112809109188560"]=true,
+    ["rbxassetid://10627013904874"]=true,
+    ["rbxassetid://102228729296384"]=true,["rbxassetid://104625283622511"]=true,["rbxassetid://104632327472742"]=true,
+    ["rbxassetid://105200830849301"]=true,["rbxassetid://106300477136129"]=true,["rbxassetid://109431876587852"]=true,
+    ["rbxassetid://110279274881589"]=true,["rbxassetid://112395455254818"]=true,["rbxassetid://113037804008732"]=true,
+    ["rbxassetid://114486446625838"]=true,["rbxassetid://118234760889759"]=true,["rbxassetid://119089145505438"]=true,
+    ["rbxassetid://119675090901934"]=true,["rbxassetid://120059928759346"]=true,["rbxassetid://12222208"]=true,
+    ["rbxassetid://12222225"]=true,["rbxassetid://126131675979001"]=true,["rbxassetid://127324570265084"]=true,
+    ["rbxassetid://127793641088496"]=true,["rbxassetid://129249459631748"]=true,["rbxassetid://132596270805754"]=true,
+    ["rbxassetid://140258770018994"]=true,["rbxassetid://5569523548"]=true,["rbxassetid://71834552297085"]=true,
+    ["rbxassetid://805165833096"]=true,["rbxassetid://81702359653578"]=true,["rbxassetid://81714228693719"]=true,
+    ["rbxassetid://823363523051"]=true,["rbxassetid://82336352305186"]=true,["rbxassetid://84116622032112"]=true,
+    ["rbxassetid://92445809840331"]=true,
+}
+
+local SLASHER_ANIM_IDS = {
+    ["104625283622511"]=true,["105316545074913"]=true,["105458270463374"]=true,
+    ["105658601731267"]=true,["106427068964975"]=true,["106538427162796"]=true,
+    ["106774825859733"]=true,["106860049270347"]=true,["108196996477620"]=true,
+    ["109246041199659"]=true,["109572851772132"]=true,["109667959938617"]=true,
+    ["110153465553223"]=true,["112609100667470"]=true,["113041754598835"]=true,
+    ["114126519127454"]=true,["114266653674439"]=true,["114348932845243"]=true,
+    ["114506382930939"]=true,["116107946837042"]=true,["116618003477002"]=true,
+    ["117384979233854"]=true,["118298475669935"]=true,["120059928759346"]=true,
+    ["120112897026015"]=true,["120161287604619"]=true,["120950360130737"]=true,
+    ["121080480916189"]=true,["121293883585738"]=true,["121858217776572"]=true,
+    ["12222208"]=true,["122709416391891"]=true,["123172382755876"]=true,
+    ["123556520269026"]=true,["124269076578545"]=true,["124523003071322"]=true,
+    ["124705663396411"]=true,["125403313786645"]=true,["126038164510727"]=true,
+    ["126131675979001"]=true,["126171487400618"]=true,
+    ["127154365553241"]=true,["127245564598429"]=true,["128137868531863"]=true,
+    ["129260077168659"]=true,["129405885079224"]=true,["129638875679599"]=true,
+    ["129853747901446"]=true,["129921445546291"]=true,["130321333480982"]=true,
+    ["130812999515723"]=true,["130958529065375"]=true,["133509103047518"]=true,
+    ["134720314512566"]=true,["134815821722409"]=true,["135372846369700"]=true,
+    ["135853087227453"]=true,["136472776382806"]=true,["138547840635558"]=true,
+    ["138938529389204"]=true,["139688966958293"]=true,["18885909645"]=true,
+    ["70371667919898"]=true,["70785407091644"]=true,["70948173568515"]=true,
+    ["73248483552036"]=true,["74707328554358"]=true,["77375846492436"]=true,
+    ["80073963691293"]=true,["80277760801310"]=true,["80540530406270"]=true,
+    ["81299297965542"]=true,["81362825527808"]=true,["82336352305186"]=true,
+    ["82843272472677"]=true,["83829782357897"]=true,["84069821282466"]=true,
+    ["84116622032112"]=true,["87294535821555"]=true,["87989533095285"]=true,
+    ["88451353906104"]=true,["88970503168421"]=true,["90289023448875"]=true,
+    ["90620531468240"]=true,["91509234639766"]=true,["91775720375859"]=true,
+    ["92567970681901"]=true,["93069721274110"]=true,["93366464803829"]=true,
+    ["94958041603347"]=true,["95216132788412"]=true,["96587400766332"]=true,
+    ["99824350842479"]=true,["99829427721752"]=true,["80640560792047"]=true,
+}
+
+-- 必须放在 ID_DB 之前：ID_DB 里引用了 DUSEKKAR_ANIM_NUMS，
+-- 而 local 变量在声明前是 nil，会导致 ID_DB.dusekkar = nil，界面统计时 pairs(nil) 报错
+local _DusekkarHookInstalled = false
+local DUSEKKAR_ANIM_IDS = { ["rbxassetid://121353303159875"]=true,["rbxassetid://107120030929069"]=true,["rbxassetid://118933622288262"]=true,["rbxassetid://77894750279891"]=true }
+-- 其它地方都先把 AnimationId 去掉非数字再比，这里却整串比，执行器返回不带前缀时会直接失配
+local DUSEKKAR_ANIM_NUMS = {}
+for k in pairs(DUSEKKAR_ANIM_IDS) do DUSEKKAR_ANIM_NUMS[tostring(k):gsub("%D", "")] = true end
+
+-- =====================================================================
+-- 统一 ID 库
+-- 说明：NIGHTSAKEN 的四张表是实测过的，作为唯一真源，不复制、不改写。
+--       DCX 的 131 个 ID 里，48 个与上表重复（已验证），83 个为独有。
+--       这 83 个的相邻差值是等差的、且同时出现在动画表和音效表里，
+--       高度疑似批量生成，因此单独隔离，默认不参与匹配。
+-- =====================================================================
+local ID_DB = {
+    punch    = _punchAnimIds,
+    slash    = SLASHER_ANIM_IDS,
+    sound    = _ab_soundIDs,
+    dusekkar = DUSEKKAR_ANIM_NUMS,
+    unverified = {
+        ["18885937766"]=true,["18885940850"]=true,["71834552297085"]=true,["72722244508749"]=true,
+        ["81702359653578"]=true,["91628732643385"]=true,["96959123077498"]=true,["98456918873918"]=true,
+        ["99050723653468"]=true,["101736016625776"]=true,["102228729296384"]=true,["105200830849301"]=true,
+        ["105415540898010"]=true,["106300477136129"]=true,["107444859834748"]=true,["109431876587852"]=true,
+        ["111415926592375"]=true,["112395455254818"]=true,["113037804008732"]=true,["114159864966636"]=true,
+        ["114356208094580"]=true,["115403107018365"]=true,["116527305931161"]=true,["119181003138006"]=true,
+        ["121086746534252"]=true,["124619925708292"]=true,["126355327951215"]=true,["126830014841198"]=true,
+        ["126896426760253"]=true,["127793641088496"]=true,["128414736976503"]=true,["128647082364719"]=true,
+        ["133363345661032"]=true,["135884061951801"]=true,["137294836274819"]=true,["139309647473555"]=true,
+        ["139572948362741"]=true,["139835501933932"]=true,["142851739482716"]=true,["144729402831182"]=true,
+        ["146129483729104"]=true,["149382754027381"]=true,["149407362817394"]=true,["152406193748293"]=true,
+        ["152685274910382"]=true,["155783209463712"]=true,["155963182749103"]=true,["158934728164927"]=true,
+        ["159241073628471"]=true,["161204837592841"]=true,["162518947361928"]=true,["164527384912036"]=true,
+        ["165796836274819"]=true,["167849203748192"]=true,["169074729103728"]=true,["170284936182745"]=true,
+        ["172352618294736"]=true,["173562849103728"]=true,["175630507382641"]=true,["176849203718492"]=true,
+        ["178908396471532"]=true,["179284736192845"]=true,["182186285362741"]=true,["182563748192037"]=true,
+        ["183948573829104"]=true,["184857362910485"]=true,["185464174273819"]=true,["185766251091826"]=true,
+        ["185849273618492"]=true,["186675140182207"]=true,["187584039273648"]=true,["188284736192845"]=true,
+        ["188492928364089"]=true,["188742063182736"]=true,["189401817455420"]=true,["190310706546861"]=true,
+        ["191219595638202"]=true,["191562849103728"]=true,["192019952091647"]=true,["192128484729543"]=true,
+        ["194849203718492"]=true,["195297840982736"]=true,["198575729873641"]=true
+    },
+}
+
+-- 统一成纯数字索引：原表有的带 rbxassetid:// 前缀，有的不带
+local ID_SOUND_NUMS = {}
+for k in pairs(_ab_soundIDs) do ID_SOUND_NUMS[tostring(k):gsub("%D", "")] = true end
+local ID_ANY_ATTACK = {}
+for k in pairs(_punchAnimIds) do ID_ANY_ATTACK[k] = true end
+for k in pairs(SLASHER_ANIM_IDS) do ID_ANY_ATTACK[k] = true end
+
+local function idNorm(v) return tostring(v or ""):gsub("%D", "") end
+local function idIsAttackSound(id)
+    local n = idNorm(id)
+    if ID_SOUND_NUMS[n] or ID_ANY_ATTACK[n] then return true end
+    return QE.UseUnverifiedIDs and ID_DB.unverified[n] == true
+end
+local function idIsAttackAnim(id)
+    local n = idNorm(id)
+    if ID_ANY_ATTACK[n] then return true end
+    return QE.UseUnverifiedIDs and ID_DB.unverified[n] == true
+end
+
+local M1_KEYWORDS = { "swing","slash","m1","swipe","stab","lunge","claw","punch","basicattack","lightattack" }
+local _ab_seen, _ab_hooked, _ab_animHooked = {}, {}, {}
+local _ab_active = false
+
+
+local TARGET_ANIMATION_ID = "100725497418533"
+local DASHSTAB_ANIM_ID = "89448354637442"
+-- 拆成两份文件后，local 变量无法跨文件共享，所以背刺状态统一放进 BS 表。
+-- 第一部分（逻辑）和第二部分（界面）拿到的是同一个表，开关才能真正生效。
+local BS = {
+    Enabled = false, AutoStuds = false, DetectPing = false, MoreDirect = false,
+    MoreDirectRN = false, MoreDirectEnd = false, DistCheck = false,
+    DistCheckStuds = 7, StartDelay = 0.05, Duration = 0.2,
+    BehindStuds = 4, AutoStandStuds = 5.5, AutoRunStuds = 3.4,
+    DashstabEnabled = false, DsStartDelay = 0.1,
+    Running = false, Doitmate = false, Speed = nil,
+}
+
+local autoCoinFlipThread = nil
+local shootConn1, shootConn2, shootConn3 = nil, nil, nil
+
+-- UI ngay sau nhóm local đầu file
+local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+    Title = "XZC",
+    Footer = "v0.1 · 作者：SBG",
+    Icon = 93364949241311,
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+})
+
+local Tabs = {
+    Block = Window:AddTab("自动格挡", "shield"),
+    Stamina = Window:AddTab("体力调节", "zap"),
+    ["UI Settings"] = Window:AddTab("界面设置", "settings"),
+}
+
+-- FEATURES & LOGIC
+local function log(msg) if CONFIG.DEBUG then warn("[NS] " .. tostring(msg)) end end
+
+local function getRemote()
+    if _remote and _remote.Parent then return _remote end
+    -- 失败缓存：避免每帧/每次循环都走 WaitForChild 链，把线程卡住最多 25 秒
+    if _remoteFailedAt and (os.clock() - _remoteFailedAt) < 3 then return nil end
+    local ok, re = pcall(function()
+        local mods = ReplicatedStorage:FindFirstChild("Modules")
+        if not mods then return nil end
+        local net = mods:FindFirstChild("Network")
+        if not net then return nil end
+        -- 两份脚本对路径的写法不一致：一份是 Network/Network/RemoteEvent，
+        -- 一份是 Network/RemoteEvent。合并后两种都试，以实际存在的那个为准。
+        local deep = net:FindFirstChild("Network")
+        local fromDeep = deep and deep:FindFirstChild("RemoteEvent")
+        if fromDeep then return fromDeep end
+        return net:FindFirstChild("RemoteEvent")
+    end)
+    if ok and re then _remote = re; return re end
+    _remoteFailedAt = os.clock()
+    return nil
+end
+
+local FB_SAVED = nil
+local FB_INVOKED = false
+
+local function applyFullbright()
+    if not MISC.Fullbright then return end
+  -- ===== XZC 第 2/6 段 · 接上一段末尾 =====
+    pcall(function()
+        if not FB_SAVED then
+            FB_SAVED = {
+                Brightness = Lighting.Brightness, ClockTime = Lighting.ClockTime,
+                Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient,
+                EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+                EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+                FogEnd = Lighting.FogEnd, FogStart = Lighting.FogStart,
+                GlobalShadows = Lighting.GlobalShadows,
+            }
+        end
+        Lighting.Brightness = 1.5
+        Lighting.ClockTime = 14
+        Lighting.Ambient = Color3.fromRGB(128, 128, 128)
+        Lighting.OutdoorAmbient = Color3.fromRGB(128, 128, 128)
+        Lighting.EnvironmentDiffuseScale = 0.5
+        Lighting.EnvironmentSpecularScale = 0.5
+        Lighting.FogEnd = 1e100
+        Lighting.FogStart = 0
+        Lighting.GlobalShadows = false
+        for _, e in ipairs(Lighting:GetChildren()) do
+            if e:IsA("Atmosphere") or e:IsA("BloomEffect")
+            or e:IsA("ColorCorrectionEffect") or e:IsA("BlurEffect")
+            or e:IsA("SunRaysEffect") or e:IsA("DepthOfFieldEffect") then
+                e:Destroy()
+            end
+        end
+        if not FB_INVOKED then
+            FB_INVOKED = true
+            local mods = ReplicatedStorage:FindFirstChild("Modules")
+            local net = mods and mods:FindFirstChild("Network")
+            local net2 = net and net:FindFirstChild("Network")   -- 原来少了这一层，rf 永远为 nil
+            local rf = net2 and net2:FindFirstChild("RemoteFunction")
+            if rf then pcall(function() rf:InvokeServer("GetCurrentLighting") end) end
+        end
+    end)
+end
+
+local function setFullbright(on)
+    MISC.Fullbright = on and true or false
+    if MISC.Fullbright then
+        applyFullbright()
+    else
+        pcall(function()
+            if FB_SAVED then
+                for k, v in pairs(FB_SAVED) do pcall(function() Lighting[k] = v end) end
+                FB_SAVED = nil
+            end
+            FB_INVOKED = false
+        end)
+    end
+end
+
+local _fbReapply = false
+Lighting.ChildAdded:Connect(function()
+    if Halted or not MISC.Fullbright or _fbReapply then return end
+    _fbReapply = true   -- 防止每加一个特效就排队一次重刷，形成刷屏/死循环
+    task.delay(1, function()
+        _fbReapply = false
+        if MISC.Fullbright and not Halted then applyFullbright() end
+    end)
+end)
+
+local staminaBackup = nil
+
+local function staminaModule()
+    local sys = ReplicatedStorage:FindFirstChild("Systems")
+    local chr = sys and sys:FindFirstChild("Character")
+    local gm = chr and chr:FindFirstChild("Game")
+    local sp = gm and gm:FindFirstChild("Sprinting")
+    if not sp then return nil end
+    local ok, m = pcall(require, sp)
+    if not ok or type(m) ~= "table" then return nil end
+    if not m.DefaultsSet and type(m.Init) == "function" then pcall(function() m.Init() end) end
+    return m
+end
+
+local function stamFire(m)
+    if m.__staminaChangedEvent then pcall(function() m.__staminaChangedEvent:Fire() end) end
+end
+
+local function applyInfStamina()
+    pcall(function()
+        local m = staminaModule()
+        if not m then return end
+        -- 只在第一次记录，之后一直用这份原值来还原
+        if not staminaBackup then
+            staminaBackup = {
+                StaminaLoss = m.StaminaLoss,
+                StaminaGain = m.StaminaGain,
+                MaxStamina = m.MaxStamina,
+                StaminaLossDisabled = m.StaminaLossDisabled,
+                StaminaCap = m.StaminaCap,
+            }
+        end
+        local cap = tonumber(MISC.StaminaMax) or 999
+        m.StaminaLoss = 0
+        m.StaminaGain = cap
+        m.MaxStamina = cap
+        m.StaminaLossDisabled = true
+        if type(m.Stamina) == "number" and m.Stamina < cap then m.Stamina = cap end
+        if type(m.StaminaCap) == "number" then m.StaminaCap = cap end
+        stamFire(m)
+    end)
+end
+
+local function restoreStamina()
+    local m = staminaModule()
+    if m and staminaBackup then
+        m.StaminaLoss = staminaBackup.StaminaLoss
+        m.StaminaGain = staminaBackup.StaminaGain
+        m.MaxStamina = staminaBackup.MaxStamina
+        m.StaminaLossDisabled = staminaBackup.StaminaLossDisabled
+        m.StaminaCap = staminaBackup.StaminaCap
+        -- 开了无限体力后体力被拉到上限，这里压回原上限，否则关了仍然满条
+        local mx = tonumber(m.MaxStamina) or 100
+        if type(m.Stamina) == "number" and m.Stamina > mx then m.Stamina = mx end
+        stamFire(m)
+    end
+    staminaBackup = nil
+end
+
+local function startInfStamina()
+    if staminaThread then return end
+    staminaThread = task.spawn(function()
+        while MISC.InfStamina do
+            applyInfStamina()
+            task.wait(0.3)
+        end
+        staminaThread = nil
+    end)
+end
+
+local function stopInfStamina()
+    if staminaThread then pcall(task.cancel, staminaThread); staminaThread = nil end
+    pcall(restoreStamina)
+end
+
+local function setInfStamina(on)
+    MISC.InfStamina = on
+    if on then applyInfStamina(); startInfStamina() else stopInfStamina() end
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.delay(1.5, function()
+        if MISC.InfStamina then
+            staminaBackup = nil   -- 新角色是新模块，重新记录原值
+            applyInfStamina()
+            if not staminaThread then startInfStamina() end
+        end
+    end)
+end)
+
+local function applyFOV()
+    if Halted or not FOV_Active then return end
+    local cam = workspace.CurrentCamera
+    if cam and math.abs(cam.FieldOfView - FOVValue) > 0.01 then
+        pcall(function() cam.FieldOfView = FOVValue end)
+    end
+end
+
+pcall(function() RunService:UnbindFromRenderStep("NS_FOV_BIND") end)
+pcall(function()
+    RunService:BindToRenderStep("NS_FOV_BIND", Enum.RenderPriority.Camera.Value + 1000, applyFOV)
+end)
+
+local fovCamConn = nil
+local function hookCameraFOV(cam)
+    if fovCamConn then pcall(function() fovCamConn:Disconnect() end); fovCamConn = nil end
+    if not cam then return end
+    pcall(function()
+        fovCamConn = cam:GetPropertyChangedSignal("FieldOfView"):Connect(function()
+            if FOV_Active and math.abs(cam.FieldOfView - FOVValue) > 0.01 then
+                pcall(function() cam.FieldOfView = FOVValue end)
+            end
+        end)
+    end)
+end
+
+hookCameraFOV(workspace.CurrentCamera)
+workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    hookCameraFOV(workspace.CurrentCamera)
+    applyFOV()
+end)
+
+local function setFOV(v)
+    FOVValue = math.clamp(tonumber(v) or FOV_DEFAULT, MIN_FOV, MAX_FOV)
+    MISC.FOV = FOVValue
+    FOV_Active = true
+    applyFOV()
+end
+
+local function resetFOV()
+    FOV_Active = false          -- 关键：真正“还原”，而不是把 FOV 设成最大值
+    local cam = workspace.CurrentCamera
+    if cam then pcall(function() cam.FieldOfView = FOV_DEFAULT end) end
+end
+task.defer(applyFOV)
+
+local function lgSaveProp(o, p)
+    if not LG.saved[o] then LG.saved[o] = {} end
+    if LG.saved[o][p] == nil then
+        local ok, v = pcall(function() return o[p] end)
+        if ok then LG.saved[o][p] = v end
+    end
+end
+
+local function lgSaveDestroy(o)
+    if LG.destroyed[o] then return end
+    local parent = o.Parent; if not parent then return end
+    local ok, c = pcall(function() return o:Clone() end)
+    if ok and c then LG.destroyed[o] = {Clone = c, Parent = parent} end
+end
+
+local function lgOpt(v)
+    if not LG.enabled then return end
+    if v:IsA("BasePart") then
+        for _, p in ipairs({"CastShadow","Material","Reflectance","BackSurface","BottomSurface","FrontSurface","LeftSurface","RightSurface","TopSurface"}) do lgSaveProp(v, p) end
+        v.CastShadow = false; v.Material = Enum.Material.Plastic; v.Reflectance = 0
+        v.BackSurface = Enum.SurfaceType.SmoothNoOutlines; v.BottomSurface = Enum.SurfaceType.SmoothNoOutlines
+        v.FrontSurface = Enum.SurfaceType.SmoothNoOutlines; v.LeftSurface = Enum.SurfaceType.SmoothNoOutlines
+        v.RightSurface = Enum.SurfaceType.SmoothNoOutlines; v.TopSurface = Enum.SurfaceType.SmoothNoOutlines
+    elseif v:IsA("Decal") then
+        lgSaveProp(v, "Transparency"); lgSaveProp(v, "Texture")
+        v.Transparency = 1; v.Texture = ""
+    elseif v:IsA("ParticleEmitter") or v:IsA("Trail") then
+        lgSaveProp(v, "Lifetime"); v.Lifetime = NumberRange.new(0)
+    elseif v:IsA("ForceField") or v:IsA("Sparkles") or v:IsA("Smoke") or v:IsA("Fire") or v:IsA("Beam") then
+        lgSaveDestroy(v); v:Destroy()
+    end
+end
+-- ===== QE_S1 第 2/4 段 · 接上一段末尾 =====
+local function EnableLG()
+    if LG.enabled then return end
+    LG.enabled = true
+    local T = workspace:FindFirstChildWhichIsA("Terrain")
+    if T then
+        LG.terrainSaved = {WaterWaveSize = T.WaterWaveSize, WaterWaveSpeed = T.WaterWaveSpeed, WaterReflectance = T.WaterReflectance, WaterTransparency = T.WaterTransparency}
+        T.WaterWaveSize = 0; T.WaterWaveSpeed = 0; T.WaterReflectance = 0; T.WaterTransparency = 1
+    end
+    LG.lightSaved = {GlobalShadows = Lighting.GlobalShadows, FogEnd = Lighting.FogEnd, FogStart = Lighting.FogStart}
+    Lighting.GlobalShadows = false; Lighting.FogEnd = 9e9; Lighting.FogStart = 9e9
+    pcall(function() settings().Rendering.QualityLevel = 1 end)
+    for _, v in pairs(workspace:GetDescendants()) do pcall(lgOpt, v) end
+    for _, v in pairs(Lighting:GetDescendants()) do if v:IsA("PostEffect") then lgSaveProp(v, "Enabled"); v.Enabled = false end end
+    LG.conn = workspace.DescendantAdded:Connect(function(v)
+        if not LG.enabled then return end
+        task.defer(function() pcall(lgOpt, v) end)
+    end)
+end
+
+local function DisableLG()
+    if not LG.enabled then return end
+    LG.enabled = false
+    if LG.conn then LG.conn:Disconnect(); LG.conn = nil end
+    for o, props in pairs(LG.saved) do
+        if o and o.Parent then for p, v in pairs(props) do pcall(function() o[p] = v end) end end
+    end
+    for _, d in pairs(LG.destroyed) do
+        if d.Clone and d.Parent and d.Parent.Parent then pcall(function() d.Clone.Parent = d.Parent end) end
+    end
+    local T = workspace:FindFirstChildWhichIsA("Terrain")
+    if T then for k, v in pairs(LG.terrainSaved) do pcall(function() T[k] = v end) end end
+    for k, v in pairs(LG.lightSaved) do pcall(function() Lighting[k] = v end) end
+    table.clear(LG.saved); table.clear(LG.destroyed); table.clear(LG.terrainSaved); table.clear(LG.lightSaved)
+end
+
+local function updateInvisVisual()
+    for _, part in pairs(InvisState.Parts) do
+        if part and part.Parent then
+            part.Transparency = InvisState.Enabled and 0.5 or 0
+        end
+    end
+end
+
+local function refreshInvisChar(char)
+    InvisState.Char = char or LocalPlayer.Character
+    InvisState.Parts = {}
+    if not InvisState.Char then return end
+    InvisState.Hum = InvisState.Char:WaitForChild("Humanoid", 5)
+    InvisState.Root = InvisState.Char:WaitForChild("HumanoidRootPart", 5)
+    for _, descendant in pairs(InvisState.Char:GetDescendants()) do
+        if descendant:IsA("BasePart") and descendant ~= InvisState.Root and descendant.Transparency == 0 then
+            table.insert(InvisState.Parts, descendant)
+        end
+    end
+    updateInvisVisual()
+end
+
+local function setInvisible(on)
+    InvisState.Enabled = on and true or false
+    updateInvisVisual()
+end
+
+if LocalPlayer.Character then
+    refreshInvisChar(LocalPlayer.Character)
+end
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    InvisState.Enabled = false
+    refreshInvisChar(char)
+end)
+
+RunService.Heartbeat:Connect(function()
+    if Halted or not InvisState.Enabled then return end
+    local root = InvisState.Root
+    local hum = InvisState.Hum
+    if not root or not hum or not root.Parent or not hum.Parent then return end
+
+    local origCF = root.CFrame
+    local origCamOffset = hum.CameraOffset
+    local targetCF = origCF * CFrame.new(0, tonumber(InvisState.OffsetY) or -200000, 0)
+    local camPos = targetCF:ToObjectSpace(CFrame.new(origCF.Position)).Position
+
+    root.CFrame = targetCF
+    hum.CameraOffset = camPos
+    RunService.RenderStepped:Wait()
+
+    if root and root.Parent then
+        root.CFrame = origCF
+    end
+    if hum and hum.Parent then
+        hum.CameraOffset = origCamOffset
+    end
+end)
+
+local function VeerGetSprintBtn()
+    local ui = LocalPlayer:FindFirstChild("PlayerGui"); if not ui then return nil end
+    local m = ui:FindFirstChild("MainUI"); if not m then return nil end
+    return m:FindFirstChild("SprintingButton", true)
+end
+
+local function VeerTriggerSprint()
+    pcall(function()
+        local btn = VeerGetSprintBtn(); if not btn then return end
+        if getconnections and btn.MouseButton1Down then
+            for _, c in pairs(getconnections(btn.MouseButton1Down)) do pcall(function() c.Function() end); return end
+        end
+        pcall(function() btn:Activate() end)
+    end)
+end
+
+local function VeerATGetFolder()
+    local a = ReplicatedStorage:FindFirstChild("Assets"); if not a then return nil end
+    local s = a:FindFirstChild("Survivors"); if not s then return nil end
+    local v = s:FindFirstChild("Veeronica"); if not v then return nil end
+    return v:FindFirstChild("Behavior")
+end
+
+local function VeerATMonitor(h)
+    if not h or VeerState.atMonitors[h] then return end
+    local conns, prev = {}, false
+    local function check()
+        if not VeerState.atRunning then return end
+        if not h.Parent then
+            for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+            VeerState.atMonitors[h] = nil
+            return
+        end
+        local ad = h.Adornee; local ch = LocalPlayer.Character
+        local cur = (ad and ch and (ad == ch or ad:IsDescendantOf(ch))) and true or false
+        if cur and not prev then pcall(VeerTriggerSprint) end
+        prev = cur
+    end
+    pcall(function() table.insert(conns, h:GetPropertyChangedSignal("Adornee"):Connect(check)) end)
+    pcall(function() table.insert(conns, h.AncestryChanged:Connect(check)) end)
+    VeerState.atMonitors[h] = conns   -- 存 conns，停用时才能断开；原来只存 true，连接永久泄漏
+    task.spawn(check)
+end
+
+local function VeerATAttach(f)
+    if not f then return false end
+    for _, o in ipairs(f:GetDescendants()) do if o:IsA("Highlight") then pcall(VeerATMonitor, o) end end
+    if VeerState.atConn then pcall(function() VeerState.atConn:Disconnect() end) end
+    VeerState.atConn = f.DescendantAdded:Connect(function(c) if c:IsA("Highlight") then pcall(VeerATMonitor, c) end end)
+    return true
+end
+
+local function VeerATStart()
+    if VeerState.atRunning then return end
+    VeerState.atRunning = true
+    if VeerATAttach(VeerATGetFolder()) then return end
+    VeerState.atRetry = task.spawn(function()
+        while VeerState.atRunning do
+            task.wait(3)
+            if VeerATAttach(VeerATGetFolder()) then break end
+        end
+    end)
+end
+
+local function VeerATStop()
+    if not VeerState.atRunning then return end
+    VeerState.atRunning = false
+    if VeerState.atConn then VeerState.atConn:Disconnect(); VeerState.atConn = nil end
+  -- ===== XZC 第 3/6 段 · 接上一段末尾 =====
+    if VeerState.atRetry then pcall(task.cancel, VeerState.atRetry); VeerState.atRetry = nil end
+    for h, conns in pairs(VeerState.atMonitors) do
+        if type(conns) == "table" then
+            for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+        end
+    end
+    VeerState.atMonitors = {}
+end
+
+local function ShadAutoSlash_FUNC()
+    if ShadAutoSlash.Thread then task.cancel(ShadAutoSlash.Thread); ShadAutoSlash.Thread = nil end
+    if not ShadAutoSlash.Enabled then return end
+    ShadAutoSlash.Thread = task.spawn(function()
+        while ShadAutoSlash.Enabled do
+            task.wait(ShadAutoSlash.Delay)
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if char and hum and hum.Health > 0 and root and char.Name == "Shedletsky" then
+                local closest, minDist = nil, ShadAutoSlash.Distance
+                local kf = getKillersFolder()
+                for _, k in ipairs(kf and kf:GetChildren() or {}) do
+                    local kr = k:FindFirstChild("HumanoidRootPart")
+                    local kh = k:FindFirstChildOfClass("Humanoid")
+                    if kr and kh and kh.Health > 0 then
+                        local d = (kr.Position - root.Position).Magnitude
+                        if d < minDist then minDist = d; closest = k end
+                    end
+                end
+                if closest then
+                    local remote = getRemote()
+                    if remote then
+                        pcall(function() remote:FireServer("UseActorAbility", {"Slash"}) end)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function ESP_Drop(m)
+    local d = ESP_Cache[m]
+    if d then
+        pcall(function() if d.hl then d.hl:Destroy() end end)
+        pcall(function() if d.bb then d.bb:Destroy() end end)
+        ESP_Cache[m] = nil
+    end
+end
+
+local function ESP_Make(m, c, tf, root)
+    if not m or not m.Parent then return nil end
+    local cached = ESP_Cache[m]
+    if cached then
+        if cached.hl then cached.hl.FillColor = c; cached.hl.OutlineColor = c end
+        return cached
+    end
+    local ok, d = pcall(function()
+        local hl = Instance.new("Highlight")
+        hl.Name = "Sys_ESP_HL"; hl.Adornee = m
+        hl.FillColor = c; hl.OutlineColor = c
+        hl.FillTransparency = ESP_CFG.OutlineOnly and 1 or 0.7
+        hl.OutlineTransparency = ESP_CFG.NoOutline and 1 or 0
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; hl.Parent = m
+        local r = root or m:FindFirstChild("HumanoidRootPart")
+            or m:FindFirstChild("ItemRoot")
+            or m:FindFirstChild("Main")
+            or m.PrimaryPart
+            or (m:IsA("BasePart") and m)
+            or m:FindFirstChildWhichIsA("BasePart", true)
+        local bb, lbl = nil, nil
+        if r then
+            bb = Instance.new("BillboardGui")
+            bb.Name = "Sys_ESP_BB"; bb.Adornee = r
+            bb.Size = UDim2.new(0, 220, 0, 30); bb.StudsOffset = Vector3.new(0, 3, 0)
+            bb.AlwaysOnTop = true; bb.Parent = r
+            lbl = Instance.new("TextLabel", bb)
+            lbl.Size = UDim2.new(1,0,1,0); lbl.BackgroundTransparency = 1
+            lbl.TextColor3 = c; lbl.TextStrokeTransparency = 0
+            lbl.TextStrokeColor3 = Color3.fromRGB(0,0,0); lbl.TextSize = 12
+            lbl.Font = Enum.Font.GothamBold
+        end
+        return {hl = hl, bb = bb, lbl = lbl, textFunc = tf, color = c, root = r}
+    end)
+    if ok and d then ESP_Cache[m] = d; return d end
+    return nil
+end
+
+local function ESP_GetMap()
+    local _m = workspace:FindFirstChild("Map")
+    local _ig = _m and _m:FindFirstChild("Ingame")
+    return _ig and _ig:FindFirstChild("Map")
+end
+
+local function ESP_UpdateGens()
+    local _gm = ESP_GetMap()
+    if not _gm then ESP_GenRounds = {}; return end
+    local _g = {}
+    for _, _o in ipairs(_gm:GetChildren()) do
+        if _o.Name == "Generator" then table.insert(_g, _o) end
+    end
+    ESP_GenRounds = _g
+end
+
+-- 透视模块已移除入口，这轮巡检不再需要（保留函数以免其他地方引用报错）
+-- task.spawn(function() while not Halted do task.wait(0.5); pcall(ESP_UpdateGens) end end)
+
+local function ESP_CheckGear(prompt)
+    if not prompt:IsA("ProximityPrompt") then return false end
+    local action = (prompt.ActionText or ""):lower()
+    local obj = (prompt.ObjectText or ""):lower()
+    return action:find("gear") or obj:find("gear") or action:find("齿轮") or obj:find("齿轮")
+end
+
+local function ESP_RegisterGear(prompt)
+    if not ESP_CheckGear(prompt) then return end
+    local part = prompt.Parent
+    if part and part:IsA("Attachment") then part = part.Parent end
+    local model, rootPart
+    if part and part:IsA("BasePart") then
+        model = part:FindFirstAncestorOfClass("Model") or part
+        rootPart = part
+    elseif part and part:IsA("Model") then          -- 原实现直接跳过挂在 Model 下的 prompt，齿轮 ESP 对这类结构完全失效
+        model = part
+        rootPart = part.PrimaryPart or part:FindFirstChildWhichIsA("BasePart")
+    end
+    if model and rootPart and rootPart.Parent then
+        ESP_GearCache[model] = {part = rootPart, prompt = prompt}
+    end
+end
+
+workspace.DescendantAdded:Connect(function(inst)
+    if inst:IsA("ProximityPrompt") then task.defer(ESP_RegisterGear, inst) end
+end)
+
+task.spawn(function()
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") then pcall(ESP_RegisterGear, inst) end
+    end
+end)
+
+task.spawn(function()
+    while not Halted do
+        task.wait(0.8)
+        pcall(function()
+            for m, _ in pairs(ESP_Cache) do if not m or not m.Parent then ESP_Drop(m) end end
+        end)
+        local am = {}
+        if ESP_CFG.EspGen then
+            pcall(function()
+                for _, g in ipairs(ESP_GenRounds) do
+                    if g and g.Parent and g:FindFirstChild("Main") then
+                        am[g] = {color = ESP_CFG.generatorColor, text = function()
+                            local p = g:FindFirstChild("Progress") and g.Progress.Value or 0
+                            return string.format("Generator %d%%", p)
+                        end}
+                    end
+                end
+            end)
+        end
+        local pf = workspace:FindFirstChild("Players")
+        if pf then
+            local kf = pf:FindFirstChild("Killers")
+            local sf = pf:FindFirstChild("Survivors")
+            if kf and ESP_CFG.EspKiller then
+                pcall(function()
+                    for _, m in ipairs(kf:GetChildren()) do
+                        if m:IsA("Model") and m ~= ESP_LP.Character then
+                            am[m] = {color = ESP_CFG.killerColor, text = function()
+                                local h = m:FindFirstChildOfClass("Humanoid")
+                                return m.Name .. (h and string.format(" HP:%d", math.floor(h.Health)) or "")
+                            end}
+                        end
+                    end
+                end)
+            end
+            if sf and ESP_CFG.EspSurv then
+                pcall(function()
+                    for _, m in ipairs(sf:GetChildren()) do
+                        if m:IsA("Model") and m ~= ESP_LP.Character then
+                            am[m] = {color = ESP_CFG.survivorColor, text = function()
+                                local h = m:FindFirstChildOfClass("Humanoid")
+                                return m.Name .. (h and string.format(" HP:%d", math.floor(h.Health)) or "")
+                            end}
+                        end
+                    end
+                end)
+            end
+        end
+        if ESP_CFG.EspItem then
+            pcall(function()
+                local map = workspace:FindFirstChild("Map")
+                local seen = {}
+                local function check(o)
+                    if seen[o] then return end
+                    if not (o:IsA("Model") or o:IsA("Tool")) then return end
+                    local n = o.Name:lower()
+                    if n:find("medkit") or n:find("bloxy") or n:find("cola") then
+                        seen[o] = true
+                        am[o] = {color = ESP_CFG.itemColor, text = function()
+                            local nn = o.Name:lower()
+                            if nn:find("medkit") then return "Medkit"
+                            elseif nn:find("bloxy") or nn:find("cola") then return "Cola"
+                            else return o.Name end
+                        end}
+                    end
+                end
+                if map then for _, o in ipairs(map:GetDescendants()) do check(o) end end
+                for _, o in ipairs(workspace:GetChildren()) do check(o) end
+            end)
+        end
+        if ESP_CFG.EspGear then
+            pcall(function()
+                for model, data in pairs(ESP_GearCache) do
+                    if not model.Parent or not data.part.Parent then
+                        ESP_GearCache[model] = nil
+                        ESP_Drop(model)
+                    else
+                        am[model] = {color = ESP_CFG.gearColor, text = function() return "Gear" end, customRoot = data.part}
+                    end
+                end
+            end)
+        end
+        pcall(function()
+            for m, i in pairs(am) do
+                local d = ESP_Make(m, i.color, i.text, i.customRoot)
+                if d then
+                    if d.hl then
+                        d.hl.FillColor = i.color; d.hl.OutlineColor = i.color
+                        d.hl.FillTransparency = ESP_CFG.OutlineOnly and 1 or 0.7
+                        d.hl.OutlineTransparency = ESP_CFG.NoOutline and 1 or 0
+                    end
+                    if d.lbl then d.lbl.TextColor3 = i.color; pcall(function() d.lbl.Text = i.text() end) end
+                end
+            end
+            for m, _ in pairs(ESP_Cache) do if not am[m] then ESP_Drop(m) end end
+        end)
+    end
+end)
+
+local _hitboxKeys = nil
+local function getKillerHitbox(killerName)
+    if not killerName then return DEFAULT_HITBOX end
+    -- pairs 顺序不确定 + 前缀匹配，会让 "JohnDoe"/"John Doe" 这类重名随机取到不同的表
+    if not _hitboxKeys then
+        _hitboxKeys = {}
+        for name in pairs(KILLER_HITBOX) do table.insert(_hitboxKeys, name) end
+        table.sort(_hitboxKeys, function(a, b) return #a > #b end)  -- 最长匹配优先
+    end
+    for _, name in ipairs(_hitboxKeys) do
+        if string.find(killerName, name, 1, true) then return KILLER_HITBOX[name] end
+    end
+    return DEFAULT_HITBOX
+end
+
+local _lastBlockAt = 0
+local function fireBlock()
+    if isBlocking then return false end
+    -- 同一次攻击可能同时命中音效链和动画链，冷却避免重复发包
+    local now = os.clock()
+    if now - _lastBlockAt < (QE.Cooldown or 0) then return false end
+    local remote = getRemote(); if not remote then return false end
+    _lastBlockAt = now
+    isBlocking = true
+    pcall(function()
+        remote:FireServer(unpack({"UseActorAbility", {buffer.fromstring("\003\005\000\000\000Block")}}))
+    end)
+    task.delay(0.10, function() isBlocking = false end)
+    return true
+end
+
+-- 前向声明：实现在文件后段的 QE 运行时模块
+local QEStartHDT, QEStopHDT
+
+local function abHasLOS(killerModel, kRoot)
+    if not QE.WallCheck then return true end
+    local ch = LocalPlayer.Character
+    local root = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    params.FilterDescendantsInstances = {ch}
+    local res = workspace:Raycast(root.Position, kRoot.Position - root.Position, params)
+    return (not res) or res.Instance:IsDescendantOf(killerModel)
+end
+
+-- =====================================================================
+-- XZC 圆圈格挡（v0.1）
+-- 旧实现：跟随杀手 QueryHitbox 构造判定盒，再查盒子有没有压到自己
+-- 新实现：以玩家脚下为圆心画一个半径为 CircleRadius 的圈
+--         杀手站进圈里、并且播放了 ID 库里的攻击动画或音效 → 直接格挡
+-- 圈是一个可视化模型（圆盘 + 32 段圆环），跟随角色，半径改动即时重建
+-- 全部挂在 QE 表上，避免再占顶层 local（原文件已接近 200 上限）
+-- =====================================================================
+do
+    local SEG = 32
+    local VS = { model = nil, disc = nil, segs = {}, radius = 0, conn = nil }
+
+    local function newPart(size, color, tp, mat)
+        local p = Instance.new("Part")
+        p.Anchored = true
+        p.CanCollide = false
+        p.CanTouch = false
+        p.CanQuery = false
+        p.CastShadow = false
+        p.Material = mat or Enum.Material.ForceField
+        p.Color = color
+        p.Transparency = tp
+        p.Size = size
+        p.TopSurface = Enum.SurfaceType.Smooth
+        p.BottomSurface = Enum.SurfaceType.Smooth
+        return p
+    end
+
+    local function destroyCircle()
+        if VS.model then
+            pcall(function()
+                VS.model:Destroy()
+            end)
+            VS.model = nil
+        end
+        VS.disc = nil
+        VS.segs = {}
+        VS.radius = 0
+    end
+
+    local function buildCircle(r)
+        destroyCircle()
+        local m = Instance.new("Model")
+        m.Name = "XZC_BlockCircle"
+        local col = CONFIG.HitboxColor or Color3.fromRGB(255, 255, 255)
+        local tp = math.clamp((CONFIG.HitboxTransparency or 0.8) + 0.1, 0, 0.95)
+
+        -- 地面圆盘：Cylinder 的轴默认沿 X，转 90° 让它平躺
+        local disc = newPart(Vector3.new(0.06, r * 2, r * 2), col, tp, Enum.Material.ForceField)
+        disc.Shape = Enum.PartType.Cylinder
+        disc.CFrame = CFrame.Angles(0, 0, math.rad(90))
+        disc.Parent = m
+        VS.disc = disc
+
+        -- 圆环：32 段细条，长度按弦长算，转 -（角度+90°）让长边贴着切线
+        local chord = 2 * r * math.sin(math.pi / SEG)
+        for i = 1, SEG do
+            local a = (i - 1) * (math.pi * 2 / SEG)
+            local p = newPart(Vector3.new(chord + 0.14, 0.08, 0.16), col, 0.05, Enum.Material.Neon)
+            p.CFrame = CFrame.new(math.cos(a) * r, 0, math.sin(a) * r)
+                * CFrame.Angles(0, -(a + math.pi / 2), 0)
+            p.Parent = m
+            VS.segs[i] = p
+        end
+
+        m.WorldPivot = CFrame.new()
+        m.Parent = workspace
+        VS.model = m
+        VS.radius = r
+    end
+
+    function QE.CircleRestyle()
+        if not VS.model then return end
+        local col = CONFIG.HitboxColor or Color3.fromRGB(255, 255, 255)
+        local tp = math.clamp((CONFIG.HitboxTransparency or 0.8) + 0.1, 0, 0.95)
+        if VS.disc then
+            VS.disc.Color = col
+            VS.disc.Transparency = tp
+        end
+        for _, p in ipairs(VS.segs) do
+            p.Color = col
+        end
+    end
+
+    local function updateTransform()
+        local ch = LocalPlayer.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not root or not VS.model then
+            -- 死亡/换局时没有根部位，先把圈藏起来，别留在原地
+            if VS.model and VS.model.Parent then
+                VS.model.Parent = nil
+            end
+            return
+        end
+        local base = root.Position - Vector3.new(0, 2.6, 0)
+        if VS.model.PivotTo then
+            VS.model:PivotTo(CFrame.new(base))   -- 整模型一次移动，比逐个写 CFrame 省得多
+        else
+            if VS.disc then
+                VS.disc.CFrame = CFrame.new(base) * CFrame.Angles(0, 0, math.rad(90))
+            end
+            local r = VS.radius
+            for i, p in ipairs(VS.segs) do
+                local a = (i - 1) * (math.pi * 2 / SEG)
+                p.CFrame = CFrame.new(base.X + math.cos(a) * r, base.Y, base.Z + math.sin(a) * r)
+                    * CFrame.Angles(0, -(a + math.pi / 2), 0)
+            end
+        end
+    -- ===== XZC 第 4/6 段 · 接上一段末尾 =====
+    end
+
+    function QE.CircleStart()
+        if VS.conn then return end
+        VS.conn = RunService.RenderStepped:Connect(function()
+            if Halted then return end
+            if not CONFIG.AutoBlock or not CONFIG.ShowHitboxVisual then
+                if VS.model and VS.model.Parent then
+                    VS.model.Parent = nil      -- 只隐藏，不销毁，避免每帧重建
+                end
+                return
+            end
+            local r = QE.CircleRadius or 15
+            if not VS.model or math.abs(VS.radius - r) > 0.01 then
+                buildCircle(r)
+            elseif not VS.model.Parent then
+                VS.model.Parent = workspace
+            end
+            updateTransform()
+        end)
+    end
+
+    function QE.CircleStop()
+        if VS.conn then
+            pcall(function()
+                VS.conn:Disconnect()
+            end)
+        end
+        VS.conn = nil
+        destroyCircle()
+    end
+
+    -- 触发：动画/音效命中 ID 库后调用，判定"杀手是否站在圈里"
+    function QE.CircleCheck(killerModel)
+        if not killerModel or not killerModel.Parent then return end
+        if not _ab_active or not CONFIG.AutoBlock then return end
+        local myChar = LocalPlayer.Character
+        if not myChar then return end
+        task.spawn(function()
+            -- 攻击动作有前摇，杀手可能在播放动画的瞬间才踏进圈
+            -- 所以不只看这一帧，给 0.35 秒窗口持续判断
+            local deadline = os.clock() + 0.35
+            while os.clock() < deadline do
+                if not _ab_active or not CONFIG.AutoBlock then return end
+                if LocalPlayer.Character ~= myChar then return end
+                local myRoot = myChar:FindFirstChild("HumanoidRootPart")
+                local kroot = killerModel:FindFirstChild("HumanoidRootPart")
+                    or killerModel:FindFirstChild("RootPart")
+                if not myRoot or not kroot or not kroot.Parent then return end
+                local dx = kroot.Position.X - myRoot.Position.X
+                local dz = kroot.Position.Z - myRoot.Position.Z
+                -- 用水平距离：圈画在地上，高度差不该影响判定
+                if math.sqrt(dx * dx + dz * dz) <= (QE.CircleRadius or 15) then
+                    if (not QE.WallCheck) or abHasLOS(killerModel, kroot) then
+                        local function go()
+                            if LocalPlayer.Character ~= myChar then return end
+                            fireBlock()
+                            if QE.HDT and QE.HDTOnBlock and QEStartHDT then
+                                pcall(QEStartHDT, killerModel)
+                            end
+                        end
+                        if (QE.Delay or 0) > 0 then
+                            task.delay(QE.Delay, go)
+                        else
+                            go()
+                        end
+                        break
+                    end
+                end
+                RunService.Heartbeat:Wait()
+            end
+        end)
+    end
+end
+
+local function isM1Sound(snd)
+    if not snd or not snd:IsA("Sound") then return false end
+    -- 走统一 ID 库，这样 QE 的未验证 ID 开关能同时影响音效和动画两条链路
+    if idIsAttackSound(snd.SoundId) then return true end
+    local name = snd.Name:lower()
+    for _, kw in ipairs(M1_KEYWORDS) do if name:find(kw) then return true end end
+    return false
+end
+
+local function _ab_isMe(m) return m and (Players:GetPlayerFromCharacter(m)==LocalPlayer or m.Name==LocalPlayer.Name) end
+
+local function _ab_trigger(model)
+    if not _ab_active or not CONFIG.AutoBlock then return end
+    if not model or not model.Parent or _ab_isMe(model) then return end
+    if _ab_seen[model] and os.clock() < _ab_seen[model] then return end
+    _ab_seen[model] = os.clock() + 0.15
+    -- 圆圈模式：圈内出拳/挥砍（ID 命中）→ CircleCheck 里 fireBlock
+    QE.CircleCheck(model)
+end
+
+local function _ab_hookSound(snd, model)
+    if not snd or not snd:IsA("Sound") or _ab_hooked[snd] then return end
+    _ab_hooked[snd] = true
+    snd.Played:Connect(function()
+        if not _ab_active or not CONFIG.AutoBlock then return end
+        if not isM1Sound(snd) then return end
+        _ab_trigger(model or snd:FindFirstAncestorOfClass("Model"))
+    end)
+end
+
+local _unknownLogged = {}
+local function _ab_hookAnimator(model)
+    if not model or not model:IsA("Model") or _ab_isMe(model) then return end
+    local hum = model:FindFirstChildOfClass("Humanoid"); if not hum then return end
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if not animator or _ab_animHooked[animator] then return end
+    _ab_animHooked[animator] = true
+    animator.AnimationPlayed:Connect(function(track)
+        if not track or not track.Animation then return end
+        local raw = track.Animation.AnimationId
+        if idIsAttackAnim(raw) then _ab_trigger(model); return end
+        -- 没匹配上的动画不再静默丢弃：开着日志开关时每条只打一次，
+        -- 打一局就能把该杀手真实用的 ID 收集齐，再补进库
+        if QE.LogUnknownIDs then
+            local n = idNorm(raw)
+            if n ~= "" and not _unknownLogged[n] then
+                _unknownLogged[n] = true
+                print(string.format("[NS-QE] unknown anim id=%s model=%s anim=%s",
+                    n, tostring(model.Name), tostring(track.Animation.Name)))
+            end
+        end
+    end)
+end
+-- ===== QE_S1 第 3/4 段 · 接上一段末尾 =====
+local function _ab_hookModel(m)
+    if not m or not m:IsA("Model") or _ab_isMe(m) then return end
+    for _, d in ipairs(m:GetDescendants()) do
+        if d:IsA("Sound") then pcall(_ab_hookSound, d, m) end
+    end
+    pcall(_ab_hookAnimator, m)
+    m.DescendantAdded:Connect(function(d)
+        if d:IsA("Sound") and not _ab_isMe(m) then
+            pcall(_ab_hookSound, d, m)
+            if isM1Sound(d) then _ab_trigger(m) end
+        elseif d:IsA("Animator") and not _ab_isMe(m) then
+            pcall(_ab_hookAnimator, m)
+        end
+    end)
+end
+
+local _ab_killerConn = nil
+local _ab_modelHooked = {}
+
+local function _ab_start()
+    if _ab_active then return end
+    local kf = getKillersFolder()
+    if not kf then return end          -- 原实现先置 _ab_active=true 再 return，导致之后再开也永远开不起来
+    _ab_active = true
+    for _, c in ipairs(kf:GetChildren()) do
+        if c:IsA("Model") and not _ab_modelHooked[c] then _ab_modelHooked[c] = true; pcall(_ab_hookModel, c) end
+    end
+    if _ab_killerConn then pcall(function() _ab_killerConn:Disconnect() end) end
+    _ab_killerConn = kf.ChildAdded:Connect(function(c)
+        if c:IsA("Model") and not _ab_modelHooked[c] then _ab_modelHooked[c] = true; pcall(_ab_hookModel, c) end
+    end)
+    pcall(QE.CircleStart)
+    log("AutoBlock ON")
+end
+
+local function _ab_stop()
+    _ab_active = false
+    if _ab_killerConn then pcall(function() _ab_killerConn:Disconnect() end); _ab_killerConn = nil end
+    table.clear(_ab_seen)
+    for m in pairs(_ab_modelHooked) do if not m.Parent then _ab_modelHooked[m] = nil end end
+    pcall(QE.CircleStop)
+    log("AutoBlock OFF")
+end
+-- 内部开关控件与外部浮动按钮互相引用。状态挂 getgenv 而不是 local：
+-- 顶层局部变量已经 193 个，Lua 上限 200，再加就会在编译期直接失败
+getgenv()._qeAbToggle = nil
+getgenv()._qeBlockSyncing = false
+getgenv()._qeRefreshBtn = getgenv()._qeRefreshBtn or function() end
+
+-- 唯一的开关入口：内部 Toggle、外部按钮、快捷键解绑都走这里，保证两边永远同状态
+local function setAutoBlock(on)
+    on = on and true or false
+    CONFIG.AutoBlock = on
+    if on then _ab_start() else _ab_stop() end
+    local toggle = getgenv()._qeAbToggle
+    if toggle and not getgenv()._qeBlockSyncing then
+        getgenv()._qeBlockSyncing = true
+        pcall(function() toggle:SetValue(on) end)
+        getgenv()._qeBlockSyncing = false
+    end
+    pcall(getgenv()._qeRefreshBtn)
+end
+
+local function GetClosestKiller(Distance)
+    Distance = Distance or 55
+    local SK, SD
+    local kf = getKillersFolder()
+    if not kf then return nil end
+    for _, v in ipairs(kf:GetChildren()) do
+        if Players:GetPlayerFromCharacter(v) and LocalRoot and v:FindFirstChild("HumanoidRootPart")
+        and v:FindFirstChildOfClass("Humanoid") and v:FindFirstChildOfClass("Humanoid").Health > 0 then
+            local d = (v.HumanoidRootPart.Position - LocalRoot.Position).Magnitude
+            if d < Distance then Distance = d; SK = v; SD = d end
+        end
+    end
+    return SK, SD
+end
+
+local function FirePunch()
+    local re = getRemote()
+    if re then
+        pcall(function()
+            re:FireServer("UseActorAbility", "Punch")
+            re:FireServer("UseActorAbility", {"Punch"})
+        end)
+    end
+end
+
+local function setupPunchAimbot(character)
+    if not character then return end
+    local hum = character:WaitForChild("Humanoid", 5); if not hum then return end
+    local animator = hum:FindFirstChildOfClass("Animator"); if not animator then return end
+    animator.AnimationPlayed:Connect(function(track)
+        if not CONFIG.PunchAimbot then return end
+        local animId = track.Animation and track.Animation.AnimationId:match("%d+")
+        if animId and _punchAnimIds[animId] then
+            local killer = GetClosestKiller(CONFIG.AimbotRange or 50)
+            if killer and killer:FindFirstChild("HumanoidRootPart") and LocalRoot then
+                local krp = killer.HumanoidRootPart.Position
+                local myPos = LocalRoot.Position
+                LocalRoot.CFrame = CFrame.new(myPos, Vector3.new(krp.X, myPos.Y, krp.Z))
+                if LocalHumanoid then LocalHumanoid.AutoRotate = true end
+            end
+        end
+    end)
+end
+
+-- [removed] 原来这里有个每 5 秒清扫 _aimbotVelocityData 的循环，
+-- 但该表在全文件中从未被写入过，属于空转的死代码。
+
+local function SetupGodsakenPunch(character)
+    LocalCharacter = character
+    LocalHumanoid = character:WaitForChild("Humanoid", 5)
+    LocalRoot = character:WaitForChild("HumanoidRootPart", 5)
+    SpeedMultipliers = character:WaitForChild("SpeedMultipliers", 5)
+    FOVMultipliers = character:WaitForChild("FOVMultipliers", 5)
+    if not LocalHumanoid then return end
+    setupPunchAimbot(character)
+    LocalCharacter:GetAttributeChangedSignal("TimesHit"):Connect(function()
+        if not CONFIG.AutoPunch or isPunching then return end
+        if SpeedMultipliers and SpeedMultipliers:FindFirstChild("GuestBlocking")
+        and LocalHumanoid:GetAttribute("Overheal") ~= nil and LocalHumanoid:GetAttribute("Overheal") >= 10 then
+            local TK = GetClosestKiller()
+            if not TK or not TK:FindFirstChild("HumanoidRootPart") then return end
+            isPunching = true
+            task.spawn(function()
+                task.wait(0.08)
+                LocalCharacter:SetAttribute("DisableShiftLockMovement", true)
+                FirePunch()
+                local Timeout = workspace.DistributedGameTime + 1.25
+                local CT, SV
+                CT = RunService.RenderStepped:Connect(function()
+                    local CK = GetClosestKiller()
+                    if not CK or not CK:FindFirstChild("HumanoidRootPart") then return end
+                    local KRP = CK.HumanoidRootPart.Position
+                    local SP = Vector3.new(KRP.X, LocalRoot.Position.Y, KRP.Z)
+                    local TCF = CFrame.new(LocalRoot.Position, SP)
+                    LocalRoot.CFrame = LocalRoot.CFrame:Lerp(TCF, 0.5)
+                    if not SV then
+                        LocalRoot.Velocity = TCF.LookVector * 32
+                        SV = LocalRoot.Velocity
+                    else
+                        SV = LocalRoot.Velocity:Lerp(SV or LocalRoot.Velocity, CONFIG.AutoPunchAccuracy/100)
+                        LocalRoot.Velocity = SV
+                    end
+                end)
+                repeat task.wait(0.1)
+                until (FOVMultipliers and FOVMultipliers:FindFirstChild("HitRegistered"))
+                   or (SpeedMultipliers and not SpeedMultipliers:FindFirstChild("PunchAbility"))
+                   or workspace.DistributedGameTime > Timeout
+                CT:Disconnect()
+                task.wait(0.2)
+                LocalCharacter:SetAttribute("DisableShiftLockMovement", false)
+                isPunching = false
+            end)
+        end
+    end)
+end
+
+if LocalPlayer.Character then SetupGodsakenPunch(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(SetupGodsakenPunch)
+
+local function ApplyVoidRushControl()
+    if not CONFIG.VoidRushControl then return end
+    pcall(function()
+        local Assets = ReplicatedStorage:FindFirstChild("Assets"); if not Assets then return end
+        local K = Assets:FindFirstChild("Killers"); if not K then return end
+        local N = K:FindFirstChild("Noli"); if not N then return end
+        local NC = require(N.Config)
+        if NC then
+            for k in pairs(NC) do
+                if type(k) == "string" then
+                    if k:find("InitialTurnMult") then NC[k] = CONFIG.NoliTurnMult end
+                    if k:find("TurnSpeed") then NC[k] = CONFIG.NoliTurnSpeed end
+                end
+            end
+            log("VoidRush Noli applied")
+        end
+    end)
+end
+
+local function setVoidRushControl(on) CONFIG.VoidRushControl = on; if on then ApplyVoidRushControl() end end
+LocalPlayer.CharacterAdded:Connect(function()
+    task.delay(1.5, function() if CONFIG.VoidRushControl then ApplyVoidRushControl() end end)
+end)
+task.spawn(function() while not Halted do task.wait(2); if CONFIG.VoidRushControl then ApplyVoidRushControl() end end end)
+
+local function IsDusekkarAnimPlaying()
+    local char = LocalPlayer.Character; if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid"); if not hum then return false end
+    local an = hum:FindFirstChildOfClass("Animator"); if not an then return false end
+    for _, track in ipairs(an:GetPlayingAnimationTracks()) do
+        if track and track.Animation then
+            local id = tostring(track.Animation.AnimationId or ""):gsub("%D", "")
+            if DUSEKKAR_ANIM_NUMS[id] and track.TimePosition <= 1.7 then return true end
+        end
+    end
+    return false
+end
+
+local function EnsureDusekkarHook()
+    if _DusekkarHookInstalled then return end
+    local M = ReplicatedStorage:FindFirstChild("Modules"); if not M then return end
+    local N = M:FindFirstChild("Network"); if not N then return end
+    local N2 = N:FindFirstChild("Network"); if not N2 then return end
+    local RF = N2:FindFirstChild("RemoteFunction"); if not RF then return end
+    if not getcallbackvalue or not hookfunction then return end
+    _DusekkarHookInstalled = true
+    local ok = pcall(function()
+        local orig
+        orig = hookfunction(getcallbackvalue(RF, "OnClientInvoke"), function(...)
+            local args = table.pack(...)
+            if args[1] == "GetMousePosition" and QE.SilentAimDusekkarEnabled and IsDusekkarAnimPlaying() then
+                local char = LocalPlayer.Character; local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+                local targetFolder = nil
+                if CONFIG.SilentAimTarget == "幸存者" then
+                    targetFolder = workspace:FindFirstChild("Players") and workspace.Players:FindFirstChild("Survivors")
+                else
+                    targetFolder = workspace:FindFirstChild("Players") and workspace.Players:FindFirstChild("Killers")
+                end
+
+                if myRoot and targetFolder then
+                    local nearest, nd = nil, math.huge
+                    for _, k in ipairs(targetFolder:GetChildren()) do
+                        if k:IsA("Model") and k ~= char then
+                            local kr = k:FindFirstChild("HumanoidRootPart"); local kh = k:FindFirstChildOfClass("Humanoid")
+                            if kr and kh and kh.Health > 0 then
+                                local d = (kr.Position - myRoot.Position).Magnitude
+                                if d < nd then nd = d; nearest = k end
+                            end
+                        end
+                    end
+                    if nearest then
+                        local kh = nearest:FindFirstChildOfClass("Humanoid")
+                        local kr = nearest:FindFirstChild("HumanoidRootPart")
+                        if kr then
+                            local pos = kr.Position
+                            if kh and kh.MoveDirection.Magnitude > 0.05 then pos = pos + kh.MoveDirection * 0.5 end
+                            return pos
+                        end
+                    end
+                end
+            end
+            return orig(table.unpack(args, 1, args.n))
+        end)
+    end)
+    if not ok then _DusekkarHookInstalled = false end
+end
+
+local function refreshBsSpeed()
+    if LocalPlayer.Character then
+        local sm = LocalPlayer.Character:FindFirstChild("SpeedMultipliers")
+        if sm then BS.Speed = sm:FindFirstChild("Sprinting") end
+    end
+end
+
+refreshBsSpeed()
+LocalPlayer.CharacterAdded:Connect(function() task.wait(0.5); refreshBsSpeed() end)
+
+local _killerCache, _killerCacheAt = nil, 0
+local function getFirstValidKillerAB()
+    -- 每帧 GetDescendants 整棵子树太贵，这里做 0.2s 缓存（并复查血量）
+    if _killerCache and _killerCache.Parent and (os.clock() - _killerCacheAt) < 0.2 then
+        local h = _killerCache:FindFirstChildOfClass("Humanoid")
+        if h and h.Health > 0 then return _killerCache end
+    -- ===== XZC 第 5/6 段 · 接上一段末尾 =====
+    end
+    local kf = getKillersFolder(); if not kf then return nil end
+    for _, inst in ipairs(kf:GetChildren()) do
+        if inst:IsA("Model") then
+            local hum = inst:FindFirstChildOfClass("Humanoid")
+            local hrp = inst:FindFirstChild("HumanoidRootPart")
+            if hum and hrp and hum.Health > 0 then
+                _killerCache, _killerCacheAt = inst, os.clock()
+                return inst
+            end
+        end
+    end
+    return nil
+end
+
+local function getPingAB()
+    local ok, val = pcall(function() return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() end)
+    if ok and val then return val end
+    local ok2, val2 = pcall(function() return LocalPlayer:GetNetworkPing() * 1000 end)
+    if ok2 and val2 then return val2 end
+    return 20
+end
+
+local function runPlaceSequence()
+    if not BS.Enabled or BS.Running then return end
+    BS.Running = true
+    local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    task.wait(BS.StartDelay)
+    if not char.Parent then BS.Running = false; return end
+    local place = Instance.new("Part")
+    place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 0
+    place.CanCollide = false; place.Anchored = true; place.Parent = char
+    local oldPP = char.PrimaryPart
+    local oldSpeed = BS.Speed and BS.Speed.Value or 16
+    if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
+    local st = os.clock()
+    while os.clock() - st < BS.Duration do
+        if not char.Parent or not place.Parent or not BS.Enabled then break end
+        if BS.Speed then BS.Speed.Value = 0 end
+        BS.Doitmate = true
+        RunService.PreRender:Wait()
+    end
+    if place and place.Parent then place:Destroy() end
+    if char and char.Parent then char.PrimaryPart = oldPP end
+    if BS.Speed then BS.Speed.Value = oldSpeed end
+    BS.Doitmate = false
+    if BS.MoreDirect then
+        BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectEnd = true; BS.MoreDirectRN = false; task.wait(0.01); BS.MoreDirectEnd = false
+    end
+    BS.Running = false
+end
+
+local function runDashstabSequence()
+    if not BS.DashstabEnabled or BS.Running then return end
+    BS.Running = true
+    local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    task.wait(BS.DsStartDelay)
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not char.Parent or not hrp then BS.Running = false; return end
+    local place = Instance.new("Part")
+    place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 0
+    place.CanCollide = false; place.Anchored = true; place.Parent = char
+    local oldPP = char.PrimaryPart
+    local oldSpeed = BS.Speed and BS.Speed.Value or 16
+    if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
+    local st = os.clock()
+    while os.clock() - st < BS.Duration do
+        if not char.Parent or not place.Parent or not BS.DashstabEnabled then break end
+        if BS.Speed then BS.Speed.Value = 0 end
+        BS.Doitmate = true
+        RunService.PreRender:Wait()
+    end
+    if BS.Speed then BS.Speed.Value = oldSpeed end
+    BS.Doitmate = false
+    if BS.MoreDirect then
+        BS.MoreDirectRN = true; task.wait(0.001); BS.MoreDirectEnd = true; BS.MoreDirectRN = false; task.wait(0.001); BS.MoreDirectEnd = false
+    end
+    if place and place.Parent then place:Destroy() end
+    if char and char.Parent then char.PrimaryPart = oldPP end
+    BS.Running = false
+end
+
+pcall(function()
+    local NetworkModuleAB = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Network"):WaitForChild("Network"))
+    local CharReplicationAB = require(ReplicatedStorage:WaitForChild("Systems"):WaitForChild("Player"):WaitForChild("Game"):WaitForChild("CharacterReplication"))
+    if hookfunction then
+        local oldFire
+        oldFire = hookfunction(NetworkModuleAB.FireServerConnection, function(self, connectionName, eventType, ...)
+            local args = table.pack(eventType, ...)   -- args[1] == eventType，原实现却把它当成"第一个变参"
+            if connectionName == "UpdateCharacterPosition" then
+                local char = LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                local killer = getFirstValidKillerAB()
+                if killer and hrp then
+                    local kHrp = killer:FindFirstChild("HumanoidRootPart")
+                    if kHrp then
+                        local tCF = kHrp.CFrame * CFrame.new(0, 0, BS.BehindStuds)
+                        local tDir = hrp.CFrame * CFrame.new(0, -90000, 0)
+                        local tEnd = hrp.CFrame * CFrame.new(0, 0, 0)
+                        if BS.MoreDirectRN then
+                            args[1] = CharReplicationAB.Serialize(tDir, hrp.AssemblyLinearVelocity)
+                        elseif BS.MoreDirectEnd then
+                            args[1] = CharReplicationAB.Serialize(tEnd, hrp.AssemblyLinearVelocity)
+                        elseif BS.Doitmate then
+                            args[1] = CharReplicationAB.Serialize(tCF, hrp.AssemblyLinearVelocity)
+                        end
+                    end
+                end
+            end
+            -- 原来写成 oldFire(self, connectionName, eventType, unpack(args))：eventType 会被传两遍，
+            -- 服务端收到的参数整体错位一格，是这套 backstab 最容易"看起来生效其实被丢弃"的原因
+            return oldFire(self, connectionName, table.unpack(args, 1, args.n))
+        end)
+    end
+end)
+
+local function checkDistAB(h1, h2, range)
+    if not h1 or not h2 then return false end
+    return (h1.Position - h2.Position).Magnitude <= range
+end
+
+local function hookCharAB(character)
+    local hum = character:WaitForChild("Humanoid")
+    local animator = hum:FindFirstChild("Animator"); if not animator then return end
+    animator.AnimationPlayed:Connect(function(track)
+        if not track or not track.Animation then return end
+        local killer = getFirstValidKillerAB(); if not killer then return end
+        local id = tostring(track.Animation.AnimationId or ""):gsub("%D", "")
+        if (id == TARGET_ANIMATION_ID or id == "106086955212611") and BS.Enabled then
+            if BS.DistCheck and not checkDistAB(character.HumanoidRootPart, killer.HumanoidRootPart, BS.DistCheckStuds) then return end
+            task.spawn(runPlaceSequence)
+        elseif (id == DASHSTAB_ANIM_ID or id == "107640065977686") and BS.DashstabEnabled then
+            if BS.DistCheck and not checkDistAB(character.HumanoidRootPart, killer.HumanoidRootPart, BS.DistCheckStuds) then return end
+            task.spawn(runDashstabSequence)
+        end
+    end)
+end
+
+if LocalPlayer.Character then hookCharAB(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(hookCharAB)
+
+local lastK, lastKPos, smoothSpd = nil, nil, 0
+RunService.Heartbeat:Connect(function(dt)
+    if Halted or not BS.AutoStuds then lastK = nil; smoothSpd = 0; return end
+    local killer = getFirstValidKillerAB()
+    if killer then
+        local kHrp = killer:FindFirstChild("HumanoidRootPart")
+        if kHrp then
+            local curPos = kHrp.Position
+            local rawSpd = 0
+            if lastK == killer and lastKPos then
+                local hd = Vector3.new(curPos.X,0,curPos.Z) - Vector3.new(lastKPos.X,0,lastKPos.Z)
+                rawSpd = hd.Magnitude / dt
+            end
+            lastK = killer; lastKPos = curPos
+            smoothSpd = smoothSpd + (rawSpd - smoothSpd) * math.min(dt*15, 1)
+            local fs = math.clamp(smoothSpd, 0, 30)
+            local sRun = BS.AutoRunStuds
+            if BS.DetectPing then
+                local ping = math.max(getPingAB(), 20)
+                sRun = math.max(BS.AutoRunStuds - ((ping - 20) / 100) * 1.5, 1.0)
+            end
+            local slope = (BS.AutoStandStuds - sRun) / 26.0
+            BS.BehindStuds = BS.AutoStandStuds - (fs * slope)
+        else lastK = nil end
+    else lastK = nil; smoothSpd = 0 end
+end)
+
+local function getChargesLabel()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local ui = pg and pg:FindFirstChild("MainUI")
+    local ac = ui and ui:FindFirstChild("AbilityContainer")
+    local sh = ac and ac:FindFirstChild("Shoot")
+    return sh and sh:FindFirstChild("Charges")
+end
+
+local function SetupAutoCoinFlip()
+    if autoCoinFlipThread then pcall(task.cancel, autoCoinFlipThread); autoCoinFlipThread = nil end
+    if not CONFIG.AutoCoinFlip then return end
+    -- 原实现每次调用都会再挂一个 CharacterAdded，反复开关会叠出多条常驻循环；
+    -- 这里改成单线程 + 每轮重新判断角色，彻底不需要 CharacterAdded 连接。
+    autoCoinFlipThread = task.spawn(function()
+        while not Halted and CONFIG.AutoCoinFlip do
+            task.wait(1.85)
+            local char = LocalPlayer.Character
+            if char and char.Name == "Chance" then
+                local charges = getChargesLabel()
+                if charges and charges.Text ~= "3" then
+                    local re = getRemote()
+                    if re then
+                        pcall(function()
+                            re:FireServer("UseActorAbility", { buffer.fromstring(string.pack("<Bi4", 3, #"CoinFlip") .. "CoinFlip") })
+                        end)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function SetupShootAimHelper()
+    local animIds = {}
+    pcall(function()
+        local assets = ReplicatedStorage:FindFirstChild("Assets")
+        if assets then
+            local config = require(assets.Survivors.Chance.Config)
+            if config and config.Animations then table.insert(animIds, config.Animations.AimGun) end
+            local chanceSkins = assets.Skins.Survivors:FindFirstChild("Chance")
+            if chanceSkins then
+                for _, child in pairs(chanceSkins:GetChildren()) do
+                    if child:FindFirstChild("Config") then
+                        local skinConfig = require(child.Config)
+                        if skinConfig and skinConfig.Animations then table.insert(animIds, skinConfig.Animations.AimGun) end
+                    end
+                end
+            end
+        end
+    end)
+    if shootConn1 then shootConn1:Disconnect(); shootConn1 = nil end
+    if shootConn2 then shootConn2:Disconnect(); shootConn2 = nil end
+    if shootConn3 then shootConn3:Disconnect(); shootConn3 = nil end
+    if not CONFIG.Shoot_Aim_helper then return end
+    local function hookCharacter()
+        local humanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Humanoid")
+        if humanoid then
+            if shootConn1 then pcall(function() shootConn1:Disconnect() end); shootConn1 = nil end
+            shootConn1 = humanoid.AnimationPlayed:Connect(function(track)
+                if track.Animation and table.find(animIds, track.Animation.AnimationId) then
+                    task.spawn(function()
+                        local char = LocalPlayer.Character
+                        local hrp = char and char:FindFirstChild("HumanoidRootPart"); if not hrp then return end
+                        local target, closest = nil, math.huge
+                        local kf = getKillersFolder()
+                        for _, model in ipairs(kf and kf:GetChildren() or {}) do
+                            if model ~= char and model:IsA("Model") and model:FindFirstChild("HumanoidRootPart") then
+                                local hum = model:FindFirstChildOfClass("Humanoid")
+                                if hum and hum.Health > 0 then
+                                    local d = (model.HumanoidRootPart.Position - hrp.Position).Magnitude
+                                    if d < closest then closest = d; target = model end
+                                end
+                            end
+                        end
+                        if target then
+                            local startTime = tick()
+                            local dur = CONFIG.Shoot_Aim_helper_look_loock
+                            local originalAutoRotate = humanoid.AutoRotate
+                            humanoid.AutoRotate = false
+                            -- 原来先 task.wait(dur) 转圈、再 task.wait(dur) 瞄準：
+                            -- 实际锁定窗口变成 2×dur，而且真正瞄準时技能窗口早就过了。
+                            local spinThread
+                            if CONFIG.Shoot_360_Spin then
+                                spinThread = task.spawn(function()
+                                    while tick() - startTime < dur do
+                                        hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.rad(45), 0)
+                                        RunService.RenderStepped:Wait()
+                                    end
+                                end)
+                            end
+                            local aimThread = task.spawn(function()
+                                while tick() - startTime < dur do
+                                    if target and target.Parent and target:FindFirstChild("HumanoidRootPart") then
+                                        local tHrp = target.HumanoidRootPart
+                                        local dir = (tHrp.Position - hrp.Position).Unit
+                                        hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + Vector3.new(dir.X, 0, dir.Z))
+                                        if CONFIG.Shoot_Aim_helper_method == "锁定人形根 + 相机" then
+                                            local cam = workspace.CurrentCamera   -- 不要用开局缓存的 Camera
+                                            if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, tHrp.Position) end
+                                        end
+                                    end
+                                    RunService.RenderStepped:Wait()
+                                end
+                            end)
+                            task.wait(dur)
+                            if spinThread then pcall(task.cancel, spinThread) end
+                            if aimThread then pcall(task.cancel, aimThread) end
+                            humanoid.AutoRotate = originalAutoRotate
+                        end
+                    end)
+                end
+            end)
+        end
+    end
+    hookCharacter()
+    shootConn2 = LocalPlayer.CharacterAdded:Connect(function() task.wait(1); hookCharacter() end)
+    shootConn3 = LocalPlayer.CharacterRemoving:Connect(function() if shootConn1 then shootConn1:Disconnect(); shootConn1 = nil end end)
+end
+
+-- 统一的卸载清理：原来的 Unload 只销毁 GUI，FOV 锁定、ESP 循环、自动格挡
+-- 的连接、自动抛硬币线程都会继续跑，等于"关了界面但在后台开着挂"。
+-- =====================================================================
+-- QE 运行时模块：HDT / Noclip / AntiSlow / NoFog
+-- 均来自 DCX.lua，接到 NIGHTSAKEN 的主循环上
+-- =====================================================================
+
+-- --- HDT：贴近目标并跟随（DCX 里的"高级判定"） ---
+-- ===== QE_S1 第 4/4 段 · 接上一段末尾 =====
+local hdtActive, hdtTarget, hdtEndTime, hdtSaved = false, nil, 0, nil
+local _hdtLast = 0
+
+function QEStartHDT(killer)
+    if not QE.HDT or hdtActive then return end
+    local ch = LocalPlayer.Character
+    local root = ch and ch:FindFirstChild("HumanoidRootPart")
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local kRoot = killer and killer:FindFirstChild("HumanoidRootPart")
+    if not root or not kRoot or not hum then return end
+    if (root.Position - kRoot.Position).Magnitude > QE.HDTRange then return end
+    -- 同一目标 0.6 秒内不重复触发，否则速度会被反复清零
+    if os.clock() - _hdtLast < 0.6 then return end
+    _hdtLast = os.clock()
+    hdtActive, hdtTarget, hdtEndTime = true, killer, os.clock() + QE.HDTDuration
+    hdtSaved = { char = ch, WalkSpeed = hum.WalkSpeed, AutoRotate = hum.AutoRotate }
+    hum.WalkSpeed = 0
+    hum.AutoRotate = false
+end
+
+function QEStopHDT()
+    if not hdtActive then return end
+    hdtActive, hdtTarget = false, nil
+    local ch = LocalPlayer.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if hum and hdtSaved and hdtSaved.char == ch then
+        hum.WalkSpeed = hdtSaved.WalkSpeed
+        hum.AutoRotate = hdtSaved.AutoRotate
+    elseif hum then
+        hum.AutoRotate = true
+    end
+    hdtSaved = nil
+end
+
+-- --- Noclip：记录原始 CanCollide，关闭时还原（原 DCX 只改不还） ---
+local noclipSaved, noclipActive = {}, false
+local function QEApplyNoclip(ch)
+    if QE.Noclip then
+        for _, v in ipairs(ch:GetChildren()) do
+            if v:IsA("BasePart") then
+                if noclipSaved[v] == nil then noclipSaved[v] = v.CanCollide end
+                v.CanCollide = false
+            end
+        end
+        noclipActive = true
+    elseif noclipActive then
+        for part, col in pairs(noclipSaved) do
+            if part.Parent then pcall(function() part.CanCollide = col end) end
+        end
+        table.clear(noclipSaved)
+        noclipActive = false
+    end
+end
+
+-- --- AntiSlow：把小于 1 的减速系数拉回 1 ---
+local function QEApplyAntiSlow(ch)
+    if not QE.AntiSlow then return end
+    local sm = ch:FindFirstChild("SpeedMultipliers")
+    if not sm then return end
+    for _, v in ipairs(sm:GetChildren()) do
+        if v:IsA("NumberValue") and v.Value < 1 then v.Value = 1 end
+    end
+end
+
+-- --- NoFog：状态切换时写一次，关闭时还原 ---
+local qeFogState = nil
+local qeFogSaved = {}
+local function QEApplyNoFog()
+    if QE.NoFog == qeFogState then return end
+    if QE.NoFog then
+        qeFogSaved.FogEnd = Lighting.FogEnd
+        qeFogSaved.FogStart = Lighting.FogStart
+        Lighting.FogEnd = math.huge
+        Lighting.FogStart = 0
+    else
+        pcall(function()
+            Lighting.FogEnd = qeFogSaved.FogEnd
+            Lighting.FogStart = qeFogSaved.FogStart
+        end)
+    end
+    qeFogState = QE.NoFog
+end
+
+-- --- 主循环挂钩 ---
+RunService.Heartbeat:Connect(function()
+    if Halted then return end
+    local ch = LocalPlayer.Character
+    if not ch then return end
+
+    if hdtActive then
+        local kRoot = hdtTarget and hdtTarget:FindFirstChild("HumanoidRootPart")
+        local root = ch:FindFirstChild("HumanoidRootPart")
+        if kRoot and root and os.clock() < hdtEndTime then
+            local targetPos = kRoot.Position + (kRoot.AssemblyLinearVelocity * QE.HDTPredict)
+            local delta = targetPos - root.Position
+            if delta.Magnitude > 0.1 then
+                root.AssemblyLinearVelocity = delta.Unit * math.min(QE.HDTSpeed, delta.Magnitude * 12)
+                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(targetPos.X, root.Position.Y, targetPos.Z))
+          -- ===== XZC 第 6/6 段 · 接上一段末尾 =====
+            end
+        else
+            QEStopHDT()
+        end
+    end
+
+    QEApplyNoclip(ch)
+    QEApplyAntiSlow(ch)
+    QEApplyNoFog()
+end)
+
+local function teardown()
+    if Halted then return end
+    Halted = true
+    pcall(function() RunService:UnbindFromRenderStep("NS_FOV_BIND") end)
+    if fovCamConn then pcall(function() fovCamConn:Disconnect() end); fovCamConn = nil end
+    pcall(function() setAutoBlock(false) end)
+    pcall(stopInfStamina)
+    pcall(function() setInvisible(false); InvisState.Parts = {} end)
+    pcall(function() setFullbright(false) end)
+    pcall(DisableLG)
+    pcall(VeerATStop)
+    pcall(QEStopHDT)
+    pcall(function()
+        if QE.NoFog then
+            QE.NoFog = false; QEApplyNoFog()
+        end
+        for part, col in pairs(noclipSaved) do
+            if part.Parent then pcall(function() part.CanCollide = col end) end
+        end
+        table.clear(noclipSaved)
+        noclipActive = false
+    end)
+    pcall(function()
+        ShadAutoSlash.Enabled = false
+        if ShadAutoSlash.Thread then pcall(task.cancel, ShadAutoSlash.Thread); ShadAutoSlash.Thread = nil end
+    end)
+    if autoCoinFlipThread then pcall(task.cancel, autoCoinFlipThread); autoCoinFlipThread = nil end
+    if shootConn1 then pcall(function() shootConn1:Disconnect() end); shootConn1 = nil end
+    if shootConn2 then pcall(function() shootConn2:Disconnect() end); shootConn2 = nil end
+    if shootConn3 then pcall(function() shootConn3:Disconnect() end); shootConn3 = nil end
+    for m in pairs(ESP_Cache) do pcall(ESP_Drop, m) end
+    local fg = getgenv()._xzcFloatGui
+    if fg then pcall(function() fg:Destroy() end); getgenv()._xzcFloatGui = nil end
+    pcall(QE.CircleStop)
+    local conns = getgenv()._xzcFloatConns
+    if type(conns) == "table" then
+        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+        getgenv()._xzcFloatConns = nil
+    end
+    if getgenv then getgenv().XZC_LOADED = nil end
+end
+
+-- 同步加载器（XZC_Sync.lua）在重新注入前会先调这个，把旧实例彻底收掉再加载新源码
+if getgenv then
+    getgenv().XZC_Unload = function()
+        pcall(teardown)
+        pcall(function() Library:Unload() end)
+    end
+end
+
+-- BLOCK TAB
+local BlockLeft = Tabs.Block:AddLeftGroupbox("自动格挡", "shield")
+getgenv()._qeAbToggle = BlockLeft:AddToggle("AutoBlock", {
+    Text = "自动格挡 (圆圈判定)",
+    Default = false,
+    Callback = function(v)
+        -- 外部按钮调 SetValue 时会回灌到这里，直接丢掉，避免两边互相改写
+        if getgenv()._qeBlockSyncing then return end
+        setAutoBlock(v)
+    end,
+})
+
+local BlockJudge = Tabs.Block:AddRightGroupbox("判定参数", "sliders")
+BlockJudge:AddSlider("QE_CircleRadius", {
+    Text = "圈半径 (格)",
+    Min = 5,
+    Max = 60,
+    Default = 15,
+    Rounding = 0,
+    Callback = function(v) QE.CircleRadius = v end,
+})
+BlockJudge:AddSlider("QE_Cooldown", {
+    Text = "格挡冷却",
+    Min = 0,
+    Max = 1,
+    Default = 0.10,
+    Rounding = 2,
+    Callback = function(v) QE.Cooldown = v end,
+})
+BlockJudge:AddSlider("QE_Delay", {
+    Text = "格挡延迟",
+    Min = 0,
+    Max = 0.3,
+    Default = 0.02,
+    Rounding = 2,
+    Callback = function(v) QE.Delay = v end,
+})
+BlockJudge:AddToggle("QE_WallCheck", {
+    Text = "隔墙不格挡",
+    Default = false,
+    Callback = function(v) QE.WallCheck = v end,
+})
+
+local BlockRight = Tabs.Block:AddRightGroupbox("圆圈视觉", "eye")
+BlockRight:AddToggle("ShowHitboxVisual", {
+    Text = "显示圆圈",
+    Default = true,
+    Callback = function(v) CONFIG.ShowHitboxVisual = v end,
+})
+BlockRight:AddSlider("HitboxTransparency", {
+    Text = "圆圈透明度",
+    Min = 0,
+    Max = 1,
+    Default = 0.8,
+    Rounding = 2,
+    Callback = function(v)
+        CONFIG.HitboxTransparency = v
+        if QE.CircleRestyle then pcall(QE.CircleRestyle) end
+    end,
+})
+BlockRight:AddLabel("圆圈颜色"):AddColorPicker("HitboxColor", {
+    Default = CONFIG.HitboxColor,
+    Title = "圆圈颜色",
+    Callback = function(v)
+        CONFIG.HitboxColor = v
+        if QE.CircleRestyle then pcall(QE.CircleRestyle) end
+    end,
+})
+
+-- STAMINA TAB
+local StamLeft = Tabs.Stamina:AddLeftGroupbox("体力调节", "zap")
+StamLeft:AddToggle("InfStamina", {
+    Text = "无限体力",
+    Default = false,
+    Callback = setInfStamina,
+})
+StamLeft:AddSlider("StaminaMax", {
+    Text = "体力上限",
+    Min = 100,
+    Max = 999,
+    Default = 999,
+    Rounding = 0,
+    Callback = function(v)
+        MISC.StaminaMax = v
+        if MISC.InfStamina then applyInfStamina() end
+    end,
+})
+StamLeft:AddLabel("开启时把体力固定在上限；关闭后还原成游戏原值。", true)
+
+-- UI SETTINGS TAB
+local UiMenuGroup = Tabs["UI Settings"]:AddLeftGroupbox("菜单", "wrench")
+-- ID 库面板：显示合并后的各类目条数，并给出未验证 ID 的开关
+local IdCount = {}
+for name, tbl in pairs({
+    punch = ID_DB.punch, slash = ID_DB.slash, sound = ID_DB.sound,
+    dusekkar = ID_DB.dusekkar, unverified = ID_DB.unverified,
+}) do
+    local n = 0
+    for _ in pairs(tbl) do n = n + 1 end
+    IdCount[name] = n
+end
+
+local IdGroup = Tabs["UI Settings"]:AddRightGroupbox("ID 库 (合并版)", "box")
+IdGroup:AddLabel(string.format(
+    "出拳 %d  |  挥砍 %d  |  音效 %d  |  Dusekkar %d",
+    IdCount.punch, IdCount.slash, IdCount.sound, IdCount.dusekkar), true)
+IdGroup:AddLabel(string.format(
+    "QE 未验证 ID: %d  (已隔离，默认关闭)", IdCount.unverified), true)
+IdGroup:AddToggle("QE_UseUnverifiedIDs", {
+    Text = "使用未验证的 QE ID",
+    Default = false,
+    Callback = function(v) QE.UseUnverifiedIDs = v end,
+})
+IdGroup:AddToggle("QE_LogUnknownIDs", {
+    Text = "记录未匹配动画 ID",
+    Default = false,
+    Callback = function(v) QE.LogUnknownIDs = v end,
+})
+
+UiMenuGroup:AddButton({
+    Text = "卸载脚本",
+    Func = function() teardown(); Library:Unload() end,
+})
+pcall(function() Library:OnUnload(teardown) end)   -- 兼容右上角关闭/热重载
+UiMenuGroup:AddLabel("菜单按键"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "菜单呼出键",
+})
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+ThemeManager:SetFolder("XZC")
+SaveManager:SetFolder("XZC/main")
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+SaveManager:LoadAutoloadConfig()
+
+-- =====================================================================
+-- 外部浮动按钮：自动格挡
+--   · 主体 64×64：点一下切换开关；按住主体拖动是无效的
+--   · 右上角 22×22 小方块：只有拖这个小方块，按钮才会跟着走
+--   · 与内部 Toggle 双向同步：任一边切换，另一边立刻跟着变
+--   · 收尾监听走全局 InputEnded，指针拖出把手再松手也不会卡住 dragging
+--   · 位置记在 getgenv()._xzcBtnPos，重载后还在原处
+-- =====================================================================
+;(function()
+    for _, g in ipairs(PlayerGui:GetChildren()) do
+        if g.Name == "XZC_FloatBlock" then pcall(function() g:Destroy() end) end
+    end
+    local oldConns = getgenv()._xzcFloatConns
+    if type(oldConns) == "table" then
+        for _, c in ipairs(oldConns) do pcall(function() c:Disconnect() end) end
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "XZC_FloatBlock"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 100
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = PlayerGui
+    getgenv()._xzcFloatGui = gui
+
+    local SIZE = 64          -- 主体
+    local HANDLE = 22        -- 拖拽把手
+    local PAD = 6            -- 把手伸出主体的距离
+    local EDGE = HANDLE + PAD + 2   -- 右侧预留，防止把手被屏幕裁掉
+
+    local cam0 = workspace.CurrentCamera
+    local vs0 = (cam0 and cam0.ViewportSize) or Vector2.new(1280, 720)
+
+    local function clampPos(p)
+        local cam = workspace.CurrentCamera
+        local vs = (cam and cam.ViewportSize) or vs0
+        return Vector2.new(
+            math.clamp(p.X, 0, math.max(0, vs.X - SIZE - EDGE)),
+            math.clamp(p.Y, PAD, math.max(PAD, vs.Y - SIZE - PAD)))
+    end
+
+    local cur
+    local saved = getgenv()._xzcBtnPos
+    if type(saved) == "table" and type(saved.x) == "number" and type(saved.y) == "number" then
+        cur = clampPos(Vector2.new(saved.x, saved.y))
+    else
+        cur = clampPos(Vector2.new(14, math.floor(vs0.Y * 0.5 - SIZE * 0.5)))
+    end
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "AutoBlockFloat"
+    btn.Size = UDim2.fromOffset(SIZE, SIZE)
+    btn.Position = UDim2.fromOffset(math.floor(cur.X), math.floor(cur.Y))
+    btn.BackgroundColor3 = Color3.fromRGB(36, 36, 42)
+    btn.BackgroundTransparency = 0.12
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.TextWrapped = true
+    btn.TextSize = 12
+    btn.Font = Enum.Font.GothamBold
+    btn.TextColor3 = Color3.fromRGB(232, 232, 238)
+    btn.Text = "自动格挡\n关闭"
+    btn.Active = true
+    btn.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 9)
+    corner.Parent = btn
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 2
+    stroke.Color = Color3.fromRGB(88, 88, 100)
+    stroke.Transparency = 0.4
+    stroke.Parent = btn
+
+    -- 拖拽把手：右上角外侧的小正方形，只有它能拖动整个按钮
+    local handle = Instance.new("TextButton")
+    handle.Name = "DragHandle"
+    handle.Size = UDim2.fromOffset(HANDLE, HANDLE)
+    handle.Position = UDim2.new(1, PAD, 0, -PAD)
+    handle.BackgroundColor3 = Color3.fromRGB(52, 52, 62)
+    handle.BackgroundTransparency = 0.08
+    handle.BorderSizePixel = 0
+    handle.AutoButtonColor = false
+    handle.Text = "≡"
+    handle.TextSize = 14
+    handle.Font = Enum.Font.GothamBold
+    handle.TextColor3 = Color3.fromRGB(186, 186, 198)
+    handle.Active = true
+    handle.ZIndex = 3
+    handle.Parent = btn
+
+    local hCorner = Instance.new("UICorner")
+    hCorner.CornerRadius = UDim.new(0, 5)
+    hCorner.Parent = handle
+
+    local hStroke = Instance.new("UIStroke")
+    hStroke.Thickness = 1
+    hStroke.Color = Color3.fromRGB(110, 110, 124)
+    hStroke.Transparency = 0.25
+    hStroke.Parent = handle
+
+    getgenv()._qeRefreshBtn = function()
+        if CONFIG.AutoBlock then
+            btn.BackgroundColor3 = Color3.fromRGB(26, 138, 78)
+            btn.TextColor3 = Color3.new(1, 1, 1)
+            btn.Text = "自动格挡\n开启"
+            stroke.Color = Color3.fromRGB(64, 224, 132)
+            stroke.Transparency = 0.05
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(36, 36, 42)
+            btn.TextColor3 = Color3.fromRGB(232, 232, 238)
+            btn.Text = "自动格挡\n关闭"
+            stroke.Color = Color3.fromRGB(88, 88, 100)
+            stroke.Transparency = 0.4
+        end
+    end
+    getgenv()._qeRefreshBtn()
+
+    -- dragging：按住把手；pressed：按住主体（只用于判断点击，不移动）
+    local dragging, pressed = false, false
+    local moved, lastPos = 0, nil
+
+    local function isPress(t)
+        return t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch
+    end
+
+    local function lightHandle(on)
+        handle.BackgroundColor3 = on and Color3.fromRGB(86, 86, 100) or Color3.fromRGB(52, 52, 62)
+        hStroke.Color = on and Color3.fromRGB(150, 150, 168) or Color3.fromRGB(110, 110, 124)
+    end
+
+    -- 只有把手能开始拖动
+    local connHandleBegan = handle.InputBegan:Connect(function(input)
+        if not isPress(input.UserInputType) then return end
+        dragging = true
+        pressed = false
+        moved = 0
+        lastPos = input.Position
+        cur = clampPos(btn.AbsolutePosition)
+        lightHandle(true)
+    end)
+
+    -- 主体只记录点击，按住拖动不会移动按钮
+    local connBodyBegan = btn.InputBegan:Connect(function(input)
+        if not isPress(input.UserInputType) then return end
+        if dragging then return end
+        pressed = true
+        moved = 0
+        lastPos = input.Position
+    end)
+
+    local connChanged = UserInputService.InputChanged:Connect(function(input)
+        if not (dragging or pressed) then return end
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
+        local d = lastPos and (input.Position - lastPos) or input.Delta
+        lastPos = input.Position
+        moved = moved + math.abs(d.X) + math.abs(d.Y)
+        if dragging then
+            cur = clampPos(cur + Vector2.new(d.X, d.Y))
+            btn.Position = UDim2.fromOffset(math.floor(cur.X), math.floor(cur.Y))
+        end
+    end)
+
+    local connEnded = UserInputService.InputEnded:Connect(function(input)
+        if not isPress(input.UserInputType) then return end
+
+        if dragging then
+            dragging = false
+            pressed = false
+            lastPos = nil
+            lightHandle(false)
+            getgenv()._xzcBtnPos = { x = math.floor(cur.X), y = math.floor(cur.Y) }
+            return
+        end
+
+        if pressed then
+            pressed = false
+            lastPos = nil
+            -- 按在主体上滑动超过 8px 视为误触，不切换
+            if moved < 8 then
+                setAutoBlock(not CONFIG.AutoBlock)
+            end
+        end
+    end)
+
+    getgenv()._xzcFloatConns = { connHandleBegan, connBodyBegan, connChanged, connEnded }
+end)()
+
+log("XZC v0.1 loaded")
