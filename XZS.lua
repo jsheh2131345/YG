@@ -244,7 +244,7 @@ for k in pairs(DUSEKKAR_ANIM_IDS) do DUSEKKAR_ANIM_NUMS[tostring(k):gsub("%D", "
 --       这 83 个的相邻差值是等差的、且同时出现在动画表和音效表里，
 --       高度疑似批量生成，因此单独隔离，默认不参与匹配。
 -- =====================================================================
-local ID_DB = {
+local ID_
     punch    = _punchAnimIds,
     slash    = SLASHER_ANIM_IDS,
     sound    = _ab_soundIDs,
@@ -478,8 +478,7 @@ end
 local function restoreStamina()
     local m = staminaModule()
     if m and staminaBackup then
-        m.StaminaLoss = staminaBackup.StaminaLoss
-        m.StaminaGain = staminaBackup.StaminaGain
+        m.StaminaLoss = staminaBackup.StaminaaminaBackup.StaminaGain
         m.MaxStamina = staminaBackup.MaxStamina
         m.StaminaLossDisabled = staminaBackup.StaminaLossDisabled
         m.StaminaCap = staminaBackup.StaminaCap
@@ -741,7 +740,7 @@ end
 
 local function VeerATAttach(f)
     if not f then return false end
-    for _, o in ipairs(f:GetDescendants()) do if o:IsA("Highlight") then pcall(VeerATMonitor, o) end end
+    for _, o in ipairs(f:GetDescendantsight") then pcall(VeerATMonitor, o) end end
     if VeerState.atConn then pcall(function() VeerState.atConn:Disconnect() end) end
     VeerState.atConn = f.DescendantAdded:Connect(function(c) if c:IsA("Highlight") then pcall(VeerATMonitor, c) end end)
     return true
@@ -981,7 +980,7 @@ task.spawn(function()
                         ESP_GearCache[model] = nil
                         ESP_Drop(model)
                     else
-                        am[model] = {color = ESP_CFG.gearColor, text = function() return "Gear" end, customRoot = data.part}
+                        am[modelP_CFG.gearColor, text = function() return "Gear" end, customRoot = data.part}
                     end
                 end
             end)
@@ -1248,8 +1247,7 @@ local function _ab_isMe(m) return m and (Players:GetPlayerFromCharacter(m)==Loca
 local function _ab_trigger(model)
     if not _ab_active or not CONFIG.AutoBlock then return end
     if not model or not model.Parent or _ab_isMe(model) then return end
-    if _ab_seen[model] and os.clock() < _ab_seen[model] then return end
-    _ab_seen[model] = os.clock() + 0.15
+    if _ab_seen[model] and os.clock() < _ab_seen[model] = os.clock() + 0.15
     -- 圆圈模式：圈内出拳/挥砍（ID 命中）→ CircleCheck 里 fireBlock
     QE.CircleCheck(model)
 end
