@@ -296,7 +296,7 @@ local ID_DB = {
         ["194849203718492"]=true,["195297840982736"]=true,["198575729873641"]=true
     },
 }
-- ===== XZC v0.2 第 2/6 段 · 接上一段末尾 =====
+-- ===== XZC v0.2 第 2/6 段 · 接上一段末尾 =====
 -- 统一成纯数字索引：原表有的带 rbxassetid:// 前缀，有的不带
 local ID_SOUND_NUMS = {}
 for k in pairs(_ab_soundIDs) do ID_SOUND_NUMS[tostring(k):gsub("%D", "")] = true end
