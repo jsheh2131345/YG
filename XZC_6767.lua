@@ -2504,7 +2504,4 @@ SaveManager:LoadAutoloadConfig()
         end
     end)
 
-    getgenv()._xzcFloatConns = { connHandleBegan, connBodyBegan, connChanged, connEnded }
-end)()
-
-log("XZC v0.2.3-FD loaded · 被遗弃的 [2V12] 复刻（全皮肤）")
+    getgenv()._xzcFloatConns = { connHandleBegan, connBodyBegan, connChanged, connEnded
