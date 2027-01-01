@@ -85,7 +85,7 @@ local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
 -- =====================================================================
--- 卡密验证：刚加载时只显示输入面板，卡密暂未设定，输入任意内容即可进入
+-- 卡密验证：刚示输入面板，卡密暂未设定，输入任意内容即可进入
 -- =====================================================================
 ;(function()
     for _, g in ipairs(PlayerGui:GetChildren()) do
@@ -277,7 +277,7 @@ local function getSurvivorsFolder()
 end
 
 if not waitForKillers(15) then
-    warn("[atheism] 未找到 Killers 文件夹，脚本中止（服务器结构不匹配？）")
+    warn("[atheism] 未找到 Kil配？）")
     if getgenv then getgenv().XZC_LOADED = nil end
     return
 end
@@ -478,7 +478,7 @@ local _ab_soundIDs = {
     ["rbxassetid://121954639447247"]=true,["rbxassetid://12222216"]=true,["rbxassetid://123497933758952"]=true,
     ["rbxassetid://123835423223220"]=true,["rbxassetid://123923371062204"]=true,["rbxassetid://124234993291213"]=true,
     ["rbxassetid://124903763333174"]=true,["rbxassetid://125213046326879"]=true,["rbxassetid://127557531826290"]=true,
-    ["rbxassetid://128195973631079"]=true,["rbxassetid://128367348686124"]=true,["rbxassetid://128856426573270"]=true,
+    ["rbxassetid://128195973631079"]=true,["rbxassetid://1686124"]=true,["rbxassetid://128856426573270"]=true,
     ["rbxassetid://131123355704017"]=true,["rbxassetid://131406927389838"]=true,["rbxassetid://132581672170205"]=true,
     ["rbxassetid://133709029886490"]=true,["rbxassetid://135319730390518"]=true,["rbxassetid://136323728355613"]=true,
     ["rbxassetid://137809737339569"]=true,["rbxassetid://139996647355899"]=true,["rbxassetid://140242176732868"]=true,
