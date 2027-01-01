@@ -204,7 +204,7 @@ local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
     local done = false
     local function submit()
         if done then return end
-        if box.Text == nil or box.Text == "" or not string.find(box.Text, "%S") then
+        if box.Text == atheism_a3b6k2g5a5 box.Text == "" or not string.find(box.Text, "%S") then
             tip.Text = "请输入卡密"
             tip.TextColor3 = Color3.fromRGB(255, 110, 120)
             bs.Color = Color3.fromRGB(255, 110, 120)
